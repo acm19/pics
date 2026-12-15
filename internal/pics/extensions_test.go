@@ -161,6 +161,62 @@ func TestExtensions_NoExtension(t *testing.T) {
 		if ext.IsJPEG(filePath) {
 			t.Errorf("IsJPEG(%s) should be false for file without extension", filePath)
 		}
+		if ext.IsHEIC(filePath) {
+			t.Errorf("IsHEIC(%s) should be false for file without extension", filePath)
+		}
+		if ext.IsMOV(filePath) {
+			t.Errorf("IsMOV(%s) should be false for file without extension", filePath)
+		}
+	}
+}
+
+func TestExtensions_IsHEIC(t *testing.T) {
+	ext := NewExtensions()
+
+	tests := []struct {
+		filePath string
+		expected bool
+	}{
+		{"photo.heic", true},
+		{"photo.HEIC", true},
+		{"photo.HeIc", true},
+		{"/path/to/IMG_0001.HEIC", true},
+		{"photo.jpg", false},
+		{"photo.jpeg", false},
+		{"video.mov", false},
+		{"document.txt", false},
+	}
+
+	for _, tt := range tests {
+		result := ext.IsHEIC(tt.filePath)
+		if result != tt.expected {
+			t.Errorf("IsHEIC(%s) = %v, expected %v", tt.filePath, result, tt.expected)
+		}
+	}
+}
+
+func TestExtensions_IsMOV(t *testing.T) {
+	ext := NewExtensions()
+
+	tests := []struct {
+		filePath string
+		expected bool
+	}{
+		{"video.mov", true},
+		{"video.MOV", true},
+		{"video.MoV", true},
+		{"/path/to/IMG_0001.MOV", true},
+		{"video.mp4", false},
+		{"photo.heic", false},
+		{"photo.jpg", false},
+		{"document.txt", false},
+	}
+
+	for _, tt := range tests {
+		result := ext.IsMOV(tt.filePath)
+		if result != tt.expected {
+			t.Errorf("IsMOV(%s) = %v, expected %v", tt.filePath, result, tt.expected)
+		}
 	}
 }
 

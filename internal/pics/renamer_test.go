@@ -417,3 +417,93 @@ func TestFileRenamer_NoOverwriteOnRename(t *testing.T) {
 		t.Errorf("CRITICAL: Expected 5 files, got %d - files were overwritten!", len(entries))
 	}
 }
+
+func TestFileRenamer_RenameFilesWithPatternMapping(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := filepath.Join(tmpDir, "test")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatalf("Failed to create test directory: %v", err)
+	}
+
+	earlyDate := parseTime(t, "2023-06-15T09:00:00Z")
+	lateDate := parseTime(t, "2023-06-15T11:00:00Z")
+	oldLate := createValidJPEGWithDate(t, testDir, "first_name.jpg", lateDate)
+	oldEarly := createValidJPEGWithDate(t, testDir, "second_name.HEIC", earlyDate)
+
+	renamer := NewFileRenamer(createTestExiftool(t))
+	ext := NewExtensions()
+	mappings, err := renamer.RenameFilesWithPatternMapping(testDir, "2023_06_June_15", ext.IsImage, nil)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	if len(mappings) != 2 {
+		t.Fatalf("Expected 2 mappings, got %d", len(mappings))
+	}
+
+	expected := map[string]string{
+		oldEarly: filepath.Join(testDir, "2023_06_June_15_00001.heic"),
+		oldLate:  filepath.Join(testDir, "2023_06_June_15_00002.jpg"),
+	}
+
+	for _, m := range mappings {
+		want, ok := expected[m.OldPath]
+		if !ok {
+			t.Errorf("Unexpected OldPath in mapping: %s", m.OldPath)
+			continue
+		}
+		if m.NewPath != want {
+			t.Errorf("For %s: expected NewPath %s, got %s", m.OldPath, want, m.NewPath)
+		}
+		assertFileExists(t, m.NewPath)
+	}
+}
+
+func TestFileRenamer_CrashRecoveryPreservesOrderByOriginalFileName(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := filepath.Join(tmpDir, "test")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatalf("Failed to create test directory: %v", err)
+	}
+
+	sameDate := parseTime(t, "2023-06-15T10:00:00Z")
+	fileA := createValidJPEGWithDate(t, testDir, "photo_a.jpg", sameDate)
+	fileB := createValidJPEGWithDate(t, testDir, "photo_b.jpg", sameDate)
+
+	et := createTestExiftool(t)
+	writer := NewExifWriter(et)
+	if _, err := writer.WriteOriginalFileNameIfMissing(fileA, "photo_a.jpg"); err != nil {
+		t.Fatalf("Failed to write EXIF for photo_a: %v", err)
+	}
+	if _, err := writer.WriteOriginalFileNameIfMissing(fileB, "photo_b.jpg"); err != nil {
+		t.Fatalf("Failed to write EXIF for photo_b: %v", err)
+	}
+
+	// Simulate an interrupted rename where photo_a was already renamed and photo_b was left as a temp file
+	crashedA := filepath.Join(testDir, "trip_00001.jpg")
+	crashedB := filepath.Join(testDir, ".tmp_rename_00000.jpg")
+	if err := os.Rename(fileA, crashedA); err != nil {
+		t.Fatalf("Failed to simulate renamed photo_a: %v", err)
+	}
+	if err := os.Rename(fileB, crashedB); err != nil {
+		t.Fatalf("Failed to simulate temp photo_b: %v", err)
+	}
+
+	renamer := NewFileRenamer(et)
+	ext := NewExtensions()
+	mappings, err := renamer.RenameFilesWithPatternMapping(testDir, "trip", ext.IsImage, nil)
+	if err != nil {
+		t.Fatalf("Expected crash-recovery rename to succeed, got: %v", err)
+	}
+	if len(mappings) != 2 {
+		t.Fatalf("Expected 2 renamed files, got %d", len(mappings))
+	}
+
+	// photo_a must remain _00001 and photo_b must become _00002 despite '.tmp_rename_' sorting before 'trip_'
+	if mappings[0].OldPath != crashedA || mappings[0].NewPath != filepath.Join(testDir, "trip_00001.jpg") {
+		t.Errorf("Expected photo_a -> trip_00001.jpg, got %+v", mappings[0])
+	}
+	if mappings[1].OldPath != crashedB || mappings[1].NewPath != filepath.Join(testDir, "trip_00002.jpg") {
+		t.Errorf("Expected photo_b -> trip_00002.jpg, got %+v", mappings[1])
+	}
+}

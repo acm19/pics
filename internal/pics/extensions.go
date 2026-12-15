@@ -16,6 +16,10 @@ type Extensions interface {
 	IsSupported(filePath string) bool
 	// IsJPEG returns true if the file extension is JPEG (jpg or jpeg).
 	IsJPEG(filePath string) bool
+	// IsHEIC returns true if the file extension is HEIC.
+	IsHEIC(filePath string) bool
+	// IsMOV returns true if the file extension is MOV.
+	IsMOV(filePath string) bool
 }
 
 // extensions implements the Extensions interface.
@@ -67,4 +71,14 @@ func (e *extensions) IsSupported(filePath string) bool {
 func (e *extensions) IsJPEG(filePath string) bool {
 	ext := strings.ToLower(filepath.Ext(filePath))
 	return ext == ".jpg" || ext == ".jpeg"
+}
+
+// IsHEIC returns true if the file extension is HEIC.
+func (e *extensions) IsHEIC(filePath string) bool {
+	return strings.ToLower(filepath.Ext(filePath)) == ".heic"
+}
+
+// IsMOV returns true if the file extension is MOV.
+func (e *extensions) IsMOV(filePath string) bool {
+	return strings.ToLower(filepath.Ext(filePath)) == ".mov"
 }

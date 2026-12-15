@@ -12,8 +12,19 @@ import (
 	"github.com/barasher/go-exiftool"
 )
 
+const (
+	// tmpRenamePrefix is the filename prefix used during two-phase renames.
+	tmpRenamePrefix = ".tmp_rename_"
+)
+
 // fileFilter is a function that determines if a file should be renamed
 type fileFilter func(filePath string) bool
+
+// RenamedFile records the pre-rename and post-rename paths of a renamed file.
+type RenamedFile struct {
+	OldPath string
+	NewPath string
+}
 
 // FileRenamer defines the interface for renaming files with patterns
 type FileRenamer interface {
@@ -37,6 +48,10 @@ type FileRenamer interface {
 	//   - int: The number of files that were renamed
 	//   - error: An error if the directory cannot be read or files cannot be renamed
 	RenameFilesWithPattern(dir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) (int, error)
+
+	// RenameFilesWithPatternMapping renames files in a directory like RenameFilesWithPattern
+	// and returns the old-to-new path mapping for each renamed file.
+	RenameFilesWithPatternMapping(dir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) ([]RenamedFile, error)
 
 	// MoveAndRenameFilesWithPattern moves files to a target directory and renames them with sequential numbering.
 	//
@@ -66,6 +81,7 @@ type FileRenamer interface {
 
 // fileRenamer implements the FileRenamer interface
 type fileRenamer struct {
+	et            *exiftool.Exiftool
 	dateExtractor *AggregatedFileDateExtractor
 	exifWriter    ExifWriter
 }
@@ -73,6 +89,7 @@ type fileRenamer struct {
 // NewFileRenamer creates a new FileRenamer instance
 func NewFileRenamer(et *exiftool.Exiftool) FileRenamer {
 	return &fileRenamer{
+		et:            et,
 		dateExtractor: NewFileDateExtractor(et),
 		exifWriter:    NewExifWriter(et),
 	}
@@ -80,25 +97,47 @@ func NewFileRenamer(et *exiftool.Exiftool) FileRenamer {
 
 // RenameFilesWithPattern renames files in a directory based on a filter and naming pattern
 func (r *fileRenamer) RenameFilesWithPattern(dir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) (int, error) {
+	renamed, err := r.renameFilesWithPatternInDir(dir, dir, baseName, filter, progressChan)
+	return len(renamed), err
+}
+
+// RenameFilesWithPatternMapping renames files in a directory and returns the old-to-new path mapping
+func (r *fileRenamer) RenameFilesWithPatternMapping(dir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) ([]RenamedFile, error) {
 	return r.renameFilesWithPatternInDir(dir, dir, baseName, filter, progressChan)
 }
 
 // MoveAndRenameFilesWithPattern moves files to a target directory and renames them
 func (r *fileRenamer) MoveAndRenameFilesWithPattern(sourceDir, targetDir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) (int, error) {
-	return r.renameFilesWithPatternInDir(sourceDir, targetDir, baseName, filter, progressChan)
+	renamed, err := r.renameFilesWithPatternInDir(sourceDir, targetDir, baseName, filter, progressChan)
+	return len(renamed), err
 }
 
-// fileWithDate holds a file path and its extracted date
+// fileWithDate holds a file path, its extracted date, and a stable tie-breaker sort key
 type fileWithDate struct {
-	path string
-	date time.Time
+	path    string
+	date    time.Time
+	sortKey string
+}
+
+// readOriginalSortKey extracts OriginalFileName from metadata for stable tie-breaking,
+// falling back to the current basename when metadata is unavailable.
+func (r *fileRenamer) readOriginalSortKey(filePath string) string {
+	if r.et != nil {
+		fileInfos := r.et.ExtractMetadata(filePath)
+		if len(fileInfos) > 0 && fileInfos[0].Err == nil {
+			if name, err := fileInfos[0].GetString(ExifOriginalFileName); err == nil && name != "" {
+				return name
+			}
+		}
+	}
+	return filepath.Base(filePath)
 }
 
 // renameFilesWithPatternInDir is the internal implementation
-func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) (int, error) {
+func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) ([]RenamedFile, error) {
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {
-		return 0, fmt.Errorf("failed to read directory: %w", err)
+		return nil, fmt.Errorf("failed to read directory: %w", err)
 	}
 
 	// Collect files matching the filter with their dates
@@ -123,36 +162,40 @@ func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName
 				date = time.Time{} // Use zero time as fallback
 			}
 			filesWithDates = append(filesWithDates, fileWithDate{
-				path: filePath,
-				date: date,
+				path:    filePath,
+				date:    date,
+				sortKey: r.readOriginalSortKey(filePath),
 			})
 		}
 	}
 
 	// Nothing to rename
 	if len(filesWithDates) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
 	// Create target directory only if there are files to move
 	if sourceDir != targetDir {
 		if err := os.MkdirAll(targetDir, 0755); err != nil {
-			return 0, fmt.Errorf("failed to create target directory: %w", err)
+			return nil, fmt.Errorf("failed to create target directory: %w", err)
 		}
 	}
 
-	// Sort files by date (oldest first), then by filename if dates are equal
+	// Sort files by date (oldest first), then by original filename metadata (or current filename) if dates are equal
 	sort.Slice(filesWithDates, func(i, j int) bool {
 		if filesWithDates[i].date.Equal(filesWithDates[j].date) {
-			// If dates are equal, sort by filename
+			if filesWithDates[i].sortKey != filesWithDates[j].sortKey {
+				return filesWithDates[i].sortKey < filesWithDates[j].sortKey
+			}
 			return filesWithDates[i].path < filesWithDates[j].path
 		}
 		return filesWithDates[i].date.Before(filesWithDates[j].date)
 	})
 
-	// Two-phase rename to avoid overwrites when reordering files
+	// Two-phase rename to avoid overwrites when reordering files (or recovering from leftover temp files)
 	totalFiles := len(filesWithDates)
 	tempPaths := make([]string, totalFiles)
+	runID := time.Now().UnixNano()
 
 	// Phase 1: Write EXIF and rename to temporary names
 	for i, fileData := range filesWithDates {
@@ -175,25 +218,30 @@ func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName
 			logger.Warn("Failed to write OriginalFileName to EXIF", "file", fileData.path, "error", err)
 		}
 
-		tempName := fmt.Sprintf(".tmp_rename_%05d%s", i, filepath.Ext(fileData.path))
+		tempName := fmt.Sprintf("%s%d_%05d%s", tmpRenamePrefix, runID, i, filepath.Ext(fileData.path))
 		tempPath := filepath.Join(targetDir, tempName)
 
 		if err := os.Rename(fileData.path, tempPath); err != nil {
-			return 0, fmt.Errorf("failed to rename %s to temp: %w", fileData.path, err)
+			return nil, fmt.Errorf("failed to rename %s to temp: %w", fileData.path, err)
 		}
 		tempPaths[i] = tempPath
 	}
 
 	// Phase 2: Rename from temporary to final names
+	renamed := make([]RenamedFile, totalFiles)
 	for i, tempPath := range tempPaths {
 		ext := strings.ToLower(filepath.Ext(tempPath))
 		newFileName := fmt.Sprintf("%s_%05d%s", baseName, i+1, ext)
 		newFilePath := filepath.Join(targetDir, newFileName)
 
 		if err := os.Rename(tempPath, newFilePath); err != nil {
-			return 0, fmt.Errorf("failed to rename temp to %s: %w", newFilePath, err)
+			return nil, fmt.Errorf("failed to rename temp to %s: %w", newFilePath, err)
+		}
+		renamed[i] = RenamedFile{
+			OldPath: filesWithDates[i].path,
+			NewPath: newFilePath,
 		}
 	}
 
-	return len(filesWithDates), nil
+	return renamed, nil
 }

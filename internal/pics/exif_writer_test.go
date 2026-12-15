@@ -197,3 +197,152 @@ func TestExifWriter_WriteOriginalFileNameIfMissing_InvalidJPEG(t *testing.T) {
 		t.Error("Expected error for invalid JPEG file")
 	}
 }
+
+// createValidMOV creates a minimal valid QuickTime MOV file for metadata tests.
+func createValidMOV(t *testing.T, dir, filename string) string {
+	t.Helper()
+	filePath := filepath.Join(dir, filename)
+
+	// Minimal QuickTime container: ftyp (20 bytes) + moov (8 bytes) + mvhd (108 bytes)
+	minimalMOV := []byte{
+		// ftyp atom (20 bytes)
+		0x00, 0x00, 0x00, 0x14, 'f', 't', 'y', 'p',
+		'q', 't', ' ', ' ',
+		0x00, 0x00, 0x02, 0x00,
+		'q', 't', ' ', ' ',
+		// moov atom (116 bytes: 8 header + 108 mvhd)
+		0x00, 0x00, 0x00, 0x74, 'm', 'o', 'o', 'v',
+		// mvhd atom (108 bytes)
+		0x00, 0x00, 0x00, 0x6C, 'm', 'v', 'h', 'd',
+		0x00, 0x00, 0x00, 0x00, // version + flags
+		0x00, 0x00, 0x00, 0x00, // creation time
+		0x00, 0x00, 0x00, 0x00, // modification time
+		0x00, 0x00, 0x02, 0x58, // time scale (600)
+		0x00, 0x00, 0x00, 0x00, // duration
+		0x00, 0x01, 0x00, 0x00, // preferred rate (1.0)
+		0x01, 0x00, 0x00, 0x00, // preferred volume (1.0) + reserved
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+		// matrix (36 bytes: unity matrix)
+		0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+		// preview time, preview duration, poster time, selection time, selection duration, current time (24 bytes)
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		// next track ID (4 bytes)
+		0x00, 0x00, 0x00, 0x01,
+	}
+
+	if err := os.WriteFile(filePath, minimalMOV, 0644); err != nil {
+		t.Fatalf("Failed to create valid MOV %s: %v", filename, err)
+	}
+	return filePath
+}
+
+func TestExifWriter_WriteVideoOriginalFileNameIfMissing_FirstAndSecondCall(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := createValidMOV(t, tmpDir, "IMG_0001.MOV")
+
+	writer := NewExifWriter(createTestExiftool(t))
+
+	// First write
+	written1, err := writer.WriteVideoOriginalFileNameIfMissing(testFile, "IMG_0001.MOV")
+	if err != nil {
+		t.Fatalf("Expected no error on first write, got: %v", err)
+	}
+	if !written1 {
+		t.Error("Expected OriginalFileName to be written on first call")
+	}
+
+	// Second write (should skip)
+	written2, err := writer.WriteVideoOriginalFileNameIfMissing(testFile, "IMG_0001.MOV")
+	if err != nil {
+		t.Fatalf("Expected no error on second write, got: %v", err)
+	}
+	if written2 {
+		t.Error("Expected OriginalFileName to be skipped when already present")
+	}
+}
+
+func TestExifWriter_WriteVideoOriginalFileNameIfMissing_PreservesAcrossRenames(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalName := "IMG_0042.MOV"
+	testFile := createValidMOV(t, tmpDir, originalName)
+
+	writer := NewExifWriter(createTestExiftool(t))
+	if _, err := writer.WriteVideoOriginalFileNameIfMissing(testFile, originalName); err != nil {
+		t.Fatalf("Failed to write OriginalFileName: %v", err)
+	}
+
+	// Rename file
+	newName := "2025_12_December_15_00001.mov"
+	newPath := filepath.Join(tmpDir, newName)
+	if err := os.Rename(testFile, newPath); err != nil {
+		t.Fatalf("Failed to rename file: %v", err)
+	}
+
+	// Attempting to write new name should not overwrite original
+	written, err := writer.WriteVideoOriginalFileNameIfMissing(newPath, newName)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if written {
+		t.Error("Expected OriginalFileName not to be overwritten after rename")
+	}
+
+	et := createTestExiftool(t)
+	fileInfos := et.ExtractMetadata(newPath)
+	if len(fileInfos) == 0 || fileInfos[0].Err != nil {
+		t.Fatalf("Failed to extract metadata from %s", newPath)
+	}
+	preserved, err := fileInfos[0].GetString(ExifOriginalFileName)
+	if err != nil {
+		t.Fatalf("Failed to read %s: %v", ExifOriginalFileName, err)
+	}
+	if preserved != originalName {
+		t.Errorf("Expected %s to be %s, got %s", ExifOriginalFileName, originalName, preserved)
+	}
+}
+
+func TestExifWriter_WriteVideoOriginalFileNameIfMissing_SkipsUnsupportedFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	for _, ext := range []string{".jpg", ".heic", ".avi", ".mkv"} {
+		t.Run(ext, func(t *testing.T) {
+			testFile := createFile(t, tmpDir, "file"+ext)
+			writer := NewExifWriter(createTestExiftool(t))
+
+			written, err := writer.WriteVideoOriginalFileNameIfMissing(testFile, "file"+ext)
+			if err != nil {
+				t.Errorf("Expected no error for %s, got: %v", ext, err)
+			}
+			if written {
+				t.Errorf("Expected %s to be skipped", ext)
+			}
+		})
+	}
+}
+
+func TestExifWriter_SkipsTemporaryRenameFilenames(t *testing.T) {
+	tmpDir := t.TempDir()
+	jpgFile := createValidJPEG(t, tmpDir, ".tmp_rename_00000.jpg")
+	movFile := createValidMOV(t, tmpDir, ".tmp_rename_00000.mov")
+
+	writer := NewExifWriter(createTestExiftool(t))
+
+	written, err := writer.WriteOriginalFileNameIfMissing(jpgFile, ".tmp_rename_00000.jpg")
+	if err != nil {
+		t.Fatalf("Expected no error for temp JPEG, got: %v", err)
+	}
+	if written {
+		t.Error("Expected temporary rename JPEG filename not to be written")
+	}
+
+	written, err = writer.WriteVideoOriginalFileNameIfMissing(movFile, ".tmp_rename_00000.mov")
+	if err != nil {
+		t.Fatalf("Expected no error for temp MOV, got: %v", err)
+	}
+	if written {
+		t.Error("Expected temporary rename MOV filename not to be written")
+	}
+}
