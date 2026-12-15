@@ -16,6 +16,6 @@ apps/ui/frontend/node_modules/
 apps/ui/frontend/dist/
 apps/ui/frontend/src/lib/wailsjs/
 
-# Claude files
+# Agent guidelines
 .claude/
-CLAUDE.md
+AGENTS.md
