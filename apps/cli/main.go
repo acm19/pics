@@ -27,15 +27,15 @@ var rootCmd = &cobra.Command{
 var parseCmd = &cobra.Command{
 	Use:   "parse SOURCE_DIR TARGET_DIR",
 	Short: "Process and organise media files",
-	Long:  `Copies media files from source subdirectories, optionally compresses JPEGs, and organises into date-based directories.`,
+	Long:  `Copies media files from source subdirectories, optionally compresses JPEGs, organises into date-based directories, and separates regular videos and iPhone live videos.`,
 	Args:  cobra.ExactArgs(2),
 	Run:   runParse,
 }
 
 var renameCmd = &cobra.Command{
 	Use:   "rename DIRECTORY NAME",
-	Short: "Rename a date-based directory and its images",
-	Long:  `Renames a date-based directory (format: YYYY MM Month DD [current-name]) and updates all image filenames.`,
+	Short: "Rename a date-based directory and its media",
+	Long:  `Renames a date-based directory (format: YYYY MM Month DD [current-name]) and updates all image, live video, and video filenames.`,
 	Args:  cobra.ExactArgs(2),
 	Run:   runRename,
 }

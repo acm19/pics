@@ -19,15 +19,19 @@ type DirectoryRenamer interface {
 
 // directoryRenamer implements the DirectoryRenamer interface
 type directoryRenamer struct {
+	et          *exiftool.Exiftool
 	extensions  Extensions
 	fileRenamer FileRenamer
+	exifWriter  ExifWriter
 }
 
 // NewDirectoryRenamer creates a new DirectoryRenamer instance
 func NewDirectoryRenamer(et *exiftool.Exiftool) DirectoryRenamer {
 	return &directoryRenamer{
+		et:          et,
 		extensions:  NewExtensions(),
 		fileRenamer: NewFileRenamer(et),
+		exifWriter:  NewExifWriter(et),
 	}
 }
 
@@ -98,8 +102,8 @@ func (r *directoryRenamer) RenameDirectory(directory, newName string) error {
 	// Convert directory name to base name for file renaming
 	newBaseName := strings.ReplaceAll(newDirName, " ", "_")
 
-	// Rename image files first (before moving directory)
-	if err := r.renameImages(absDir, newBaseName); err != nil {
+	// Rename image files and keep paired live videos matched (before moving directory)
+	if err := renameImagesAndLiveVideos(absDir, newBaseName, r.fileRenamer, r.exifWriter, r.et, r.extensions, nil, nil); err != nil {
 		return err
 	}
 
@@ -116,23 +120,9 @@ func (r *directoryRenamer) RenameDirectory(directory, newName string) error {
 	return nil
 }
 
-// renameImages renames all image files in the directory
-func (r *directoryRenamer) renameImages(absDir, newBaseName string) error {
-	imageCount, err := r.fileRenamer.RenameFilesWithPattern(absDir, newBaseName, r.extensions.IsImage, nil)
-	if err != nil {
-		return err
-	}
-
-	if imageCount > 0 {
-		logger.Info("Renaming images", "count", imageCount, "pattern", newBaseName)
-	}
-
-	return nil
-}
-
 // renameVideos renames all video files in the videos subdirectory
 func (r *directoryRenamer) renameVideos(absDir, newBaseName string) error {
-	videosDir := filepath.Join(absDir, "videos")
+	videosDir := filepath.Join(absDir, videosDirName)
 	info, err := os.Stat(videosDir)
 	if err != nil || !info.IsDir() {
 		return nil

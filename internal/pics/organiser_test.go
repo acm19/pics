@@ -210,6 +210,8 @@ func TestFileOrganiser_OrganiseVideosAndRenameImages_OnlyImages(t *testing.T) {
 
 	// Check videos subdirectory was not created
 	assertFileNotExists(t, filepath.Join(dateDir, "videos"))
+	// Check live_videos subdirectory was not created
+	assertFileNotExists(t, filepath.Join(dateDir, "live_videos"))
 }
 
 func TestFileOrganiser_OrganiseVideosAndRenameImages_OnlyVideos(t *testing.T) {
@@ -361,4 +363,120 @@ func TestFileOrganiser_OrganiseVideosAndRenameImages_MP4Videos(t *testing.T) {
 	// Check videos were removed from root
 	assertFileNotExists(t, filepath.Join(dateDir, "vid1.mp4"))
 	assertFileNotExists(t, filepath.Join(dateDir, "vid2.MP4"))
+}
+
+func TestFileOrganiser_OrganiseByDate_LiveVideoUsesHEICDate(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createDirs(t, tmpDir)
+
+	heicDate := time.Date(2023, 6, 15, 23, 59, 59, 0, time.Local)
+	nextDay := time.Date(2023, 6, 16, 0, 0, 2, 0, time.Local)
+
+	createFileWithDate(t, sourceDir, "IMG_0001.HEIC", heicDate)
+	createFileWithDate(t, sourceDir, "IMG_0001.MOV", nextDay)
+	createFileWithDate(t, sourceDir, "VID_9999.MOV", nextDay)
+
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	if err := organiser.OrganiseByDate(sourceDir, targetDir, nil); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	// Live MOV must follow its paired HEIC into June 15 despite June 16 timestamp
+	june15 := filepath.Join(targetDir, "2023 06 June 15")
+	assertFileExists(t, filepath.Join(june15, "IMG_0001.HEIC"))
+	assertFileExists(t, filepath.Join(june15, "IMG_0001.MOV"))
+
+	// Unpaired normal MOV must stay in its own June 16 date directory
+	june16 := filepath.Join(targetDir, "2023 06 June 16")
+	assertFileExists(t, filepath.Join(june16, "VID_9999.MOV"))
+}
+
+func TestFileOrganiser_OrganiseVideosAndRenameImages_SeparatesLiveVideos(t *testing.T) {
+	tmpDir := t.TempDir()
+	_, targetDir := createDirs(t, tmpDir)
+	dateDir := createDateDir(t, targetDir, "2023 06 June 15")
+
+	t1 := time.Date(2023, 6, 15, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2023, 6, 15, 10, 5, 0, 0, time.UTC)
+	t3 := time.Date(2023, 6, 15, 10, 10, 0, 0, time.UTC)
+	t4 := time.Date(2023, 6, 15, 10, 15, 0, 0, time.UTC)
+	t5 := time.Date(2023, 6, 15, 10, 20, 0, 0, time.UTC)
+	t6 := time.Date(2023, 6, 15, 10, 25, 0, 0, time.UTC)
+
+	createFileWithDate(t, dateDir, "img1.jpg", t1)
+	createFileWithDate(t, dateDir, "img2.heic", t2)
+	createFileWithDate(t, dateDir, "img2.mov", t2)
+	createFileWithDate(t, dateDir, "img3.heic", t3) // HEIC without live video
+	createFileWithDate(t, dateDir, "img4.HEIC", t4)
+	createFileWithDate(t, dateDir, "img4.MOV", t4)
+	createFileWithDate(t, dateDir, "normal1.mov", t5)
+	createFileWithDate(t, dateDir, "normal2.mp4", t6)
+
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	if err := organiser.OrganiseVideosAndRenameImages(targetDir, nil); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	// Root images numbered 1..4
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00001.jpg"))
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00002.heic"))
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00003.heic"))
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00004.heic"))
+
+	// Live videos match their HEIC indices (_00002 and _00004, NOT _00001 and _00002)
+	liveDir := filepath.Join(dateDir, "live_videos")
+	assertFileExists(t, filepath.Join(liveDir, "2023_06_June_15_00002.mov"))
+	assertFileExists(t, filepath.Join(liveDir, "2023_06_June_15_00004.mov"))
+	assertFileNotExists(t, filepath.Join(liveDir, "2023_06_June_15_00001.mov"))
+	assertFileNotExists(t, filepath.Join(liveDir, "2023_06_June_15_00003.mov"))
+
+	// Normal videos go into videos/ numbered 1..2
+	videosDir := filepath.Join(dateDir, "videos")
+	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00001.mov"))
+	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00002.mp4"))
+	assertFileNotExists(t, filepath.Join(videosDir, "2023_06_June_15_00003.mov"))
+}
+
+func TestFileOrganiser_OrganiseVideosAndRenameImages_IncrementalPreservesExistingLiveVideos(t *testing.T) {
+	tmpDir := t.TempDir()
+	_, targetDir := createDirs(t, tmpDir)
+	dateDir := createDateDir(t, targetDir, "2023 06 June 15")
+	liveDir := createDateDir(t, dateDir, "live_videos")
+	videosDir := createDateDir(t, dateDir, "videos")
+
+	tEarly := time.Date(2023, 6, 15, 9, 0, 0, 0, time.UTC)
+	tExistingHEIC := time.Date(2023, 6, 15, 10, 0, 0, 0, time.UTC)
+	tNewLive := time.Date(2023, 6, 15, 11, 0, 0, 0, time.UTC)
+	tNewVid := time.Date(2023, 6, 15, 11, 30, 0, 0, time.UTC)
+	tExistingVid := time.Date(2023, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// Previously organised files
+	createFileWithDate(t, dateDir, "2023_06_June_15_00001.heic", tExistingHEIC)
+	createFileWithDate(t, liveDir, "2023_06_June_15_00001.mov", tExistingHEIC)
+	createFileWithDate(t, videosDir, "2023_06_June_15_00001.mov", tExistingVid)
+
+	// Newly arrived files from an incremental parse
+	createFileWithDate(t, dateDir, "root-early.jpg", tEarly)
+	createFileWithDate(t, dateDir, "root-new_live.heic", tNewLive)
+	createFileWithDate(t, dateDir, "root-new_live.mov", tNewLive)
+	createFileWithDate(t, dateDir, "root-new_vid.mov", tNewVid)
+
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	if err := organiser.OrganiseVideosAndRenameImages(targetDir, nil); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	// Early photo becomes _00001, existing HEIC shifts to _00002, new live HEIC becomes _00003
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00001.jpg"))
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00002.heic"))
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00003.heic"))
+
+	// Both existing and new live videos match their final HEIC indices
+	assertFileNotExists(t, filepath.Join(liveDir, "2023_06_June_15_00001.mov"))
+	assertFileExists(t, filepath.Join(liveDir, "2023_06_June_15_00002.mov"))
+	assertFileExists(t, filepath.Join(liveDir, "2023_06_June_15_00003.mov"))
+
+	// Existing and new normal videos both preserved without overwrite
+	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00001.mov"))
+	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00002.mov"))
 }

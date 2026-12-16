@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // Helper functions
@@ -364,4 +365,148 @@ func TestDirectoryRenamer_RenameDirectory_SortsFilesAlphabetically(t *testing.T)
 			t.Errorf("Expected file %s to exist", filename)
 		}
 	}
+}
+
+func TestDirectoryRenamer_RenameDirectory_WithLiveVideosAndIndexShift(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+	liveDir := createTestDirectory(t, testDir, "live_videos")
+	videosDir := createTestDirectory(t, testDir, "videos")
+
+	tEarly := time.Date(2023, 6, 15, 9, 0, 0, 0, time.UTC)
+	t1 := time.Date(2023, 6, 15, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2023, 6, 15, 10, 5, 0, 0, time.UTC)
+	t3 := time.Date(2023, 6, 15, 10, 10, 0, 0, time.UTC)
+
+	createFileWithDate(t, testDir, "2023_06_June_15_00001.jpg", t1)
+	createFileWithDate(t, testDir, "2023_06_June_15_00002.heic", t2)
+	createFileWithDate(t, liveDir, "2023_06_June_15_00002.mov", t2)
+	createFileWithDate(t, testDir, "2023_06_June_15_00003.heic", t3)
+	createFileWithDate(t, liveDir, "2023_06_June_15_00003.mov", t3)
+	createFileWithDate(t, videosDir, "2023_06_June_15_00001.mov", t3)
+
+	// User manually adds an earlier photo before running rename, shifting all subsequent indices
+	createFileWithDate(t, testDir, "added_early.jpg", tEarly)
+
+	renamer := NewDirectoryRenamer(createTestExiftool(t))
+	if err := renamer.RenameDirectory(testDir, "vacation"); err != nil {
+		t.Fatalf("First rename failed: %v", err)
+	}
+
+	vacationDir := filepath.Join(tmpDir, "2023 06 June 15 vacation")
+	assertFilesExist(t, vacationDir, []string{
+		"2023_06_June_15_vacation_00001.jpg",
+		"2023_06_June_15_vacation_00002.jpg",
+		"2023_06_June_15_vacation_00003.heic",
+		"2023_06_June_15_vacation_00004.heic",
+	})
+	assertFilesExist(t, filepath.Join(vacationDir, "live_videos"), []string{
+		"2023_06_June_15_vacation_00003.mov",
+		"2023_06_June_15_vacation_00004.mov",
+	})
+	assertFileNotExists(t, filepath.Join(vacationDir, "live_videos", "2023_06_June_15_vacation_00001.mov"))
+	assertFileNotExists(t, filepath.Join(vacationDir, "live_videos", "2023_06_June_15_vacation_00002.mov"))
+	assertFilesExist(t, filepath.Join(vacationDir, "videos"), []string{
+		"2023_06_June_15_vacation_00001.mov",
+	})
+
+	// Run a second rename on the already-renamed directory
+	if err := renamer.RenameDirectory(vacationDir, "trip"); err != nil {
+		t.Fatalf("Second rename failed: %v", err)
+	}
+
+	tripDir := filepath.Join(tmpDir, "2023 06 June 15 trip")
+	assertFilesExist(t, tripDir, []string{
+		"2023_06_June_15_trip_00003.heic",
+		"2023_06_June_15_trip_00004.heic",
+	})
+	assertFilesExist(t, filepath.Join(tripDir, "live_videos"), []string{
+		"2023_06_June_15_trip_00003.mov",
+		"2023_06_June_15_trip_00004.mov",
+	})
+}
+
+func TestDirectoryRenamer_RenameDirectory_OrphanedLiveVideoUntouched(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+	liveDir := createTestDirectory(t, testDir, "live_videos")
+
+	createTestImage(t, testDir, "2023_06_June_15_00001.heic")
+	createTestVideo(t, liveDir, "2023_06_June_15_00001.mov")
+	// Orphaned live video (matching _00002.heic was deleted by the user)
+	createTestVideo(t, liveDir, "2023_06_June_15_00002.mov")
+
+	renamer := NewDirectoryRenamer(createTestExiftool(t))
+	if err := renamer.RenameDirectory(testDir, "holiday"); err != nil {
+		t.Fatalf("Expected no error when orphan does not collide, got: %v", err)
+	}
+
+	newDir := filepath.Join(tmpDir, "2023 06 June 15 holiday")
+	assertFilesExist(t, newDir, []string{"2023_06_June_15_holiday_00001.heic"})
+	assertFilesExist(t, filepath.Join(newDir, "live_videos"), []string{
+		"2023_06_June_15_holiday_00001.mov",
+		"2023_06_June_15_00002.mov", // Orphan left untouched
+	})
+}
+
+func TestDirectoryRenamer_RenameDirectory_OrphanedLiveVideoCollisionReturnsError(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+	liveDir := createTestDirectory(t, testDir, "live_videos")
+
+	// _00001.heic was deleted leaving _00001.mov as an orphan, while _00002.heic + _00002.mov remain.
+	// Renaming with empty name renumbers _00002.heic -> _00001.heic, whose live video target collides with the orphan.
+	createTestVideo(t, liveDir, "2023_06_June_15_00001.mov")
+	createTestImage(t, testDir, "2023_06_June_15_00002.heic")
+	createTestVideo(t, liveDir, "2023_06_June_15_00002.mov")
+
+	renamer := NewDirectoryRenamer(createTestExiftool(t))
+	if err := renamer.RenameDirectory(testDir, ""); err == nil {
+		t.Fatal("Expected error when renamed live video would collide with untouched orphan")
+	}
+
+	// Both files in live_videos/ must still exist (orphan was not overwritten)
+	assertFilesExist(t, liveDir, []string{
+		"2023_06_June_15_00001.mov",
+		"2023_06_June_15_00002.mov",
+	})
+}
+
+func TestDirectoryRenamer_RenameDirectory_CrashRecoveryWithMetadata(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+	liveDir := createTestDirectory(t, testDir, "live_videos")
+
+	et := createTestExiftool(t)
+	writer := NewExifWriter(et)
+
+	// Simulate an interrupted rename: HEIC still has original stem IMG_0005.HEIC while MOV was
+	// left as a temp/stale filename inside live_videos/ with OriginalFileName=IMG_0005.MOV.
+	t1 := time.Date(2023, 6, 15, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2023, 6, 15, 10, 5, 0, 0, time.UTC)
+	createFileWithDate(t, testDir, "2023_06_June_15_vacation_00001.jpg", t1)
+	createFileWithDate(t, testDir, "IMG_0005.HEIC", t2)
+	movPath := createValidMOV(t, liveDir, "IMG_0005.MOV")
+	if _, err := writer.WriteVideoOriginalFileNameIfMissing(movPath, "IMG_0005.MOV"); err != nil {
+		t.Fatalf("Failed to write OriginalFileName on MOV: %v", err)
+	}
+	staleMov := filepath.Join(liveDir, "2023_06_June_15_00002.mov")
+	if err := os.Rename(movPath, staleMov); err != nil {
+		t.Fatalf("Failed to simulate stale live video filename: %v", err)
+	}
+
+	renamer := NewDirectoryRenamer(et)
+	if err := renamer.RenameDirectory(testDir, "vacation"); err != nil {
+		t.Fatalf("Crash-recovery rename failed: %v", err)
+	}
+
+	newDir := filepath.Join(tmpDir, "2023 06 June 15 vacation")
+	assertFilesExist(t, newDir, []string{
+		"2023_06_June_15_vacation_00001.jpg",
+		"2023_06_June_15_vacation_00002.heic",
+	})
+	assertFilesExist(t, filepath.Join(newDir, "live_videos"), []string{
+		"2023_06_June_15_vacation_00002.mov",
+	})
+	assertFileNotExists(t, filepath.Join(newDir, "live_videos", "2023_06_June_15_00002.mov"))
 }
