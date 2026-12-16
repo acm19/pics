@@ -544,3 +544,72 @@ func TestMediaParser_ParseWithProgressChannel(t *testing.T) {
 			events[0].Stage, events[0].Current, events[0].Total, events[0].Message)
 	}
 }
+
+func TestMediaParser_Parse_LiveVideosAndNormalVideos(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+	subDir := createSubdir(t, sourceDir, "iphone")
+
+	t1 := time.Date(2023, 6, 15, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2023, 6, 15, 10, 5, 0, 0, time.UTC)
+	t3 := time.Date(2023, 6, 15, 10, 10, 0, 0, time.UTC)
+	nextDay := time.Date(2023, 6, 16, 0, 0, 5, 0, time.UTC)
+
+	createMediaFile(t, subDir, "IMG_0001.JPG", t1)
+	createMediaFile(t, subDir, "IMG_0002.HEIC", t2)
+	liveMovPath := createValidMOV(t, subDir, "IMG_0002.MOV")
+	if err := os.Chtimes(liveMovPath, nextDay, nextDay); err != nil {
+		t.Fatalf("Failed to set live MOV mod time: %v", err)
+	}
+	createMediaFile(t, subDir, "IMG_0003.HEIC", t3) // HEIC without live video
+	createMediaFile(t, subDir, "VID_0001.MOV", t3)  // Normal video
+
+	et := createTestExiftool(t)
+	organiser := NewFileOrganiser(et)
+	exifWriter := NewExifWriter(et)
+	parser := NewMediaParser("", organiser, exifWriter)
+
+	if err := parser.Parse(sourceDir, targetDir, testParseOptions); err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	dateDir := filepath.Join(targetDir, "2023 06 June 15")
+	assertMediaFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00001.jpg"))
+	assertMediaFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00002.heic"))
+	assertMediaFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00003.heic"))
+
+	// Live video moved into live_videos/ matching IMG_0002.HEIC (_00002), even though its own timestamp was next day
+	liveVideoDest := filepath.Join(dateDir, "live_videos", "2023_06_June_15_00002.mov")
+	assertMediaFileExists(t, liveVideoDest)
+	assertMediaFileNotExists(t, filepath.Join(dateDir, "live_videos", "2023_06_June_15_00001.mov"))
+
+	// Normal video moved into videos/
+	assertMediaFileExists(t, filepath.Join(dateDir, "videos", "2023_06_June_15_00001.mov"))
+
+	// OriginalFileName metadata on live video must record IMG_0002.MOV (without subdir prefix)
+	fileInfos := et.ExtractMetadata(liveVideoDest)
+	if len(fileInfos) == 0 || fileInfos[0].Err != nil {
+		t.Fatalf("Failed to read metadata from %s", liveVideoDest)
+	}
+	origName, err := fileInfos[0].GetString(ExifOriginalFileName)
+	if err != nil {
+		t.Fatalf("Expected OriginalFileName on live video, got error: %v", err)
+	}
+	if origName != "IMG_0002.MOV" {
+		t.Errorf("Expected OriginalFileName 'IMG_0002.MOV', got '%s'", origName)
+	}
+
+	// FileStats source/target count parity must hold
+	stats := NewFileStats()
+	srcCount, err := stats.GetFileCount(sourceDir)
+	if err != nil {
+		t.Fatalf("Failed to count source files: %v", err)
+	}
+	dstCount, err := stats.GetFileCount(targetDir)
+	if err != nil {
+		t.Fatalf("Failed to count target files: %v", err)
+	}
+	if srcCount != dstCount {
+		t.Errorf("Source count (%d) != target count (%d)", srcCount, dstCount)
+	}
+}

@@ -75,9 +75,10 @@ func (p *mediaParser) Parse(sourceDir, targetDir string, opts ParseOptions) erro
 }
 
 type fileToProcess struct {
-	srcPath  string
-	destPath string
-	isJPEG   bool
+	srcPath     string
+	destPath    string
+	isJPEG      bool
+	isLiveVideo bool
 }
 
 // copyAndCompressFiles copies and optionally compresses files in parallel using a worker pool
@@ -183,9 +184,16 @@ func (p *mediaParser) processFileWorker(jobs <-chan fileToProcess, errChan chan<
 			continue
 		}
 
-		// Store the original filename in EXIF metadata (before prefix was added)
+		// Store the original filename in metadata (before prefix was added)
 		originalName := filepath.Base(file.srcPath)
-		if _, err := p.exifWriter.WriteOriginalFileNameIfMissing(file.destPath, originalName); err != nil {
+		if file.isLiveVideo {
+			if _, err := p.exifWriter.WriteVideoOriginalFileNameIfMissing(file.destPath, originalName); err != nil {
+				logger.Warn("Failed to write original filename to live video", "file", file.srcPath, "error", err)
+				// Continue processing even if metadata write fails
+			} else {
+				logger.Debug("Stored original filename in live video metadata", "original", originalName, "dest", file.destPath)
+			}
+		} else if _, err := p.exifWriter.WriteOriginalFileNameIfMissing(file.destPath, originalName); err != nil {
 			logger.Warn("Failed to write original filename to EXIF", "file", file.srcPath, "error", err)
 			// Continue processing even if EXIF write fails
 		} else {
@@ -229,6 +237,8 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 	defer close(jobs)
 	logger.Info("Discovering files to process", "source", sourceDir)
 
+	heicStemsByDir := make(map[string]map[string]struct{})
+
 	filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			logger.Debug("Error accessing path", "path", path, "error", err)
@@ -271,13 +281,44 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 			logger.Debug("Discovered file", "path", path, "dest", destPath)
 
 			jobs <- fileToProcess{
-				srcPath:  path,
-				destPath: destPath,
-				isJPEG:   p.extensions.IsJPEG(path),
+				srcPath:     path,
+				destPath:    destPath,
+				isJPEG:      p.extensions.IsJPEG(path),
+				isLiveVideo: p.hasSiblingHEIC(path, heicStemsByDir),
 			}
 		}
 		return nil
 	})
+}
+
+// hasSiblingHEIC returns true if filePath is a MOV file with a valid HEIC file of the same stem
+// (case-insensitive) in the same directory.
+func (p *mediaParser) hasSiblingHEIC(filePath string, cache map[string]map[string]struct{}) bool {
+	if !p.extensions.IsMOV(filePath) {
+		return false
+	}
+
+	dir := filepath.Dir(filePath)
+	stems, cached := cache[dir]
+	if !cached {
+		stems = make(map[string]struct{})
+		entries, err := os.ReadDir(dir)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+					continue
+				}
+				candidate := filepath.Join(dir, entry.Name())
+				if p.extensions.IsHEIC(candidate) && isValidFile(candidate) == nil {
+					stems[strings.ToLower(fileStem(candidate))] = struct{}{}
+				}
+			}
+		}
+		cache[dir] = stems
+	}
+
+	_, ok := stems[strings.ToLower(fileStem(filePath))]
+	return ok
 }
 
 // copyFilePreserveTime copies a file and preserves its modification time

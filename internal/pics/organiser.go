@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/acm19/pics/internal/logger"
 	"github.com/barasher/go-exiftool"
@@ -14,24 +15,28 @@ import (
 type FileOrganiser interface {
 	// OrganiseByDate moves files to date-based directories.
 	OrganiseByDate(sourceDir, targetDir string, progressChan chan<- ProgressEvent) error
-	// OrganiseVideosAndRenameImages organises videos into subdirectories and renames images sequentially.
-	// Uses FileRenamer which also stores original filenames in EXIF before renaming.
+	// OrganiseVideosAndRenameImages organises videos and live videos into subdirectories and renames images sequentially.
+	// Uses FileRenamer which also stores original filenames in metadata before renaming.
 	OrganiseVideosAndRenameImages(targetDir string, progressChan chan<- ProgressEvent) error
 }
 
 // fileOrganiser implements the FileOrganiser interface
 type fileOrganiser struct {
+	et            *exiftool.Exiftool
 	dateExtractor *AggregatedFileDateExtractor
 	extensions    Extensions
 	fileRenamer   FileRenamer
+	exifWriter    ExifWriter
 }
 
 // NewFileOrganiser creates a new FileOrganiser instance
 func NewFileOrganiser(et *exiftool.Exiftool) FileOrganiser {
 	return &fileOrganiser{
+		et:            et,
 		dateExtractor: NewFileDateExtractor(et),
 		extensions:    NewExtensions(),
 		fileRenamer:   NewFileRenamer(et),
+		exifWriter:    NewExifWriter(et),
 	}
 }
 
@@ -45,14 +50,39 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 	}
 	logger.Info("Directory read complete", "entries", len(entries))
 
-	// Count total files
+	// Count total files and collect valid HEIC/MOV candidates for live photo pairing
 	totalFiles := 0
+	var heicPaths, movPaths []string
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			totalFiles++
+		if entry.IsDir() {
+			continue
+		}
+		totalFiles++
+		filePath := filepath.Join(sourceDir, entry.Name())
+		if isValidFile(filePath) != nil {
+			continue
+		}
+		if o.extensions.IsHEIC(filePath) {
+			heicPaths = append(heicPaths, filePath)
+		} else if o.extensions.IsMOV(filePath) {
+			movPaths = append(movPaths, filePath)
 		}
 	}
 	logger.Debug("Counted files", "totalFiles", totalFiles)
+
+	// Pair live MOV clips with their HEIC photos before moving files so both land in the same date directory
+	heicToMov := pairLiveVideos(heicPaths, movPaths, o.et, true)
+	movToHEIC := make(map[string]string, len(heicToMov))
+	pairedDateCache := make(map[string]time.Time, len(heicToMov))
+	for heicPath, movPath := range heicToMov {
+		movToHEIC[movPath] = heicPath
+		fileDate, err := o.dateExtractor.GetFileDate(heicPath)
+		if err != nil {
+			logger.Error("Failed to get file date for paired HEIC", "file", filepath.Base(heicPath), "error", err)
+			return err
+		}
+		pairedDateCache[heicPath] = fileDate
+	}
 
 	current := 0
 	for _, entry := range entries {
@@ -84,14 +114,22 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 			}
 		}
 
-		// Get file date from EXIF if available, otherwise use ModTime
-		logger.Debug("Extracting date", "file", entry.Name(), "current", current, "total", totalFiles)
-		fileDate, err := o.dateExtractor.GetFileDate(filePath)
-		if err != nil {
-			logger.Error("Failed to get file date", "file", entry.Name(), "error", err)
-			return err
+		// Use the paired HEIC date for live videos (and cached date for the HEIC itself)
+		var fileDate time.Time
+		if cached, ok := pairedDateCache[filePath]; ok {
+			fileDate = cached
+		} else if pairedHEIC, ok := movToHEIC[filePath]; ok {
+			fileDate = pairedDateCache[pairedHEIC]
+			logger.Debug("Using paired HEIC date for live video", "video", entry.Name(), "heic", filepath.Base(pairedHEIC), "date", fileDate)
+		} else {
+			logger.Debug("Extracting date", "file", entry.Name(), "current", current, "total", totalFiles)
+			fileDate, err = o.dateExtractor.GetFileDate(filePath)
+			if err != nil {
+				logger.Error("Failed to get file date", "file", entry.Name(), "error", err)
+				return err
+			}
+			logger.Debug("Date extracted", "file", entry.Name(), "date", fileDate)
 		}
-		logger.Debug("Date extracted", "file", entry.Name(), "date", fileDate)
 
 		dirName := fileDate.Format("2006 01 January 02")
 		destDir := filepath.Join(targetDir, dirName)
@@ -105,7 +143,7 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 	return nil
 }
 
-// OrganiseVideosAndRenameImages organises videos into subdirectories and renames images sequentially
+// OrganiseVideosAndRenameImages organises videos and live videos into subdirectories and renames images sequentially
 func (o *fileOrganiser) OrganiseVideosAndRenameImages(targetDir string, progressChan chan<- ProgressEvent) error {
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
@@ -143,36 +181,81 @@ func (o *fileOrganiser) OrganiseVideosAndRenameImages(targetDir string, progress
 			}
 		}
 
-		logger.Debug("Organising file %s/%s", dirPath, entry.Name())
-		if err := o.organiseVideos(dirPath, entry.Name(), progressChan); err != nil {
+		parts := strings.Fields(entry.Name())
+		if len(parts) != 4 {
+			return fmt.Errorf("unexpected directory name format: %s", entry.Name())
+		}
+		baseName := strings.Join(parts, "_")
+
+		logger.Debug("Organising directory", "path", dirPath, "name", entry.Name())
+
+		pairing, err := discoverDirectoryLiveVideos(dirPath, o.et, o.extensions)
+		if err != nil {
 			return err
 		}
-		if err := o.renameImages(dirPath, entry.Name(), progressChan); err != nil {
+
+		if err := o.organiseVideos(dirPath, baseName, pairing.pairedRootMovs, progressChan); err != nil {
+			return err
+		}
+		if err := renameImagesAndLiveVideos(dirPath, baseName, o.fileRenamer, o.exifWriter, o.et, o.extensions, pairing, progressChan); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// organiseVideos moves video files to a videos subdirectory and renames them sequentially
-func (o *fileOrganiser) organiseVideos(dir string, dirName string, progressChan chan<- ProgressEvent) error {
-	parts := strings.Fields(dirName)
-	if len(parts) != 4 {
-		return fmt.Errorf("unexpected directory name format: %s", dirName)
+// organiseVideos moves non-live video files to a videos subdirectory and renames them sequentially
+func (o *fileOrganiser) organiseVideos(dir string, baseName string, pairedRootMovs map[string]bool, progressChan chan<- ProgressEvent) error {
+	isNormalVideo := func(filePath string) bool {
+		return o.extensions.IsVideo(filePath) && !pairedRootMovs[filePath]
 	}
-	videosName := strings.Join(parts, "_")
-	videosDir := filepath.Join(dir, "videos")
-	_, err := o.fileRenamer.MoveAndRenameFilesWithPattern(dir, videosDir, videosName, o.extensions.IsVideo, progressChan)
+
+	videosDir := filepath.Join(dir, videosDirName)
+	if info, err := os.Stat(videosDir); err == nil && info.IsDir() {
+		// Incremental parse into a directory that already has videos/: move new normal videos in
+		// keeping their original names (disambiguating only on collision), then re-sort and rename all.
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return fmt.Errorf("failed to read directory: %w", err)
+		}
+		moved := 0
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			srcPath := filepath.Join(dir, entry.Name())
+			if isValidFile(srcPath) != nil || !isNormalVideo(srcPath) {
+				continue
+			}
+			dstPath := uniquePathInDir(videosDir, entry.Name())
+			if err := os.Rename(srcPath, dstPath); err != nil {
+				return fmt.Errorf("failed to move video %s to %s: %w", srcPath, dstPath, err)
+			}
+			moved++
+		}
+		if moved > 0 {
+			_, err = o.fileRenamer.RenameFilesWithPattern(videosDir, baseName, o.extensions.IsVideo, progressChan)
+			return err
+		}
+		return nil
+	}
+
+	_, err := o.fileRenamer.MoveAndRenameFilesWithPattern(dir, videosDir, baseName, isNormalVideo, progressChan)
 	return err
 }
 
-// renameImages renames image files with a sequential pattern
-func (o *fileOrganiser) renameImages(dir, dirName string, progressChan chan<- ProgressEvent) error {
-	parts := strings.Fields(dirName)
-	if len(parts) != 4 {
-		return fmt.Errorf("unexpected directory name format: %s", dirName)
+// uniquePathInDir returns filepath.Join(dir, name) if unused, otherwise appends a numeric suffix before the extension.
+func uniquePathInDir(dir, name string) string {
+	candidate := filepath.Join(dir, name)
+	if _, err := os.Stat(candidate); os.IsNotExist(err) {
+		return candidate
 	}
-	picsName := strings.Join(parts, "_")
-	_, err := o.fileRenamer.RenameFilesWithPattern(dir, picsName, o.extensions.IsImage, progressChan)
-	return err
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; ; i++ {
+		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, i, ext))
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
 }

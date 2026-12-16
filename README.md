@@ -15,7 +15,8 @@ For maintainers: see [RELEASING.md](RELEASING.md) for the release process.
   - **Supported video formats:** MOV, MP4, AVI, MKV, WEBM, FLV, WMV, M4V, 3GP, M2TS, MTS, OGV, TS
 - Optional JPEG compression with configurable quality.
 - Organises files into date-based directories (YYYY MM Month DD) using EXIF creation date when available.
-- Moves videos to separate subdirectories.
+- Moves regular videos to `videos/` and iPhone Live Photo `.mov` clips (paired with `.heic` photos) to `live_videos/`, keeping live video filenames matched 1:1 with their corresponding `.heic` images across `parse` and `rename`.
+- Stores `OriginalFileName` metadata on images and live videos for origin tracking and idempotent recovery.
 - Renames images sequentially (preserves original file extensions).
 - Preserves file modification times.
 - Structured logging with debug mode.
@@ -313,7 +314,8 @@ time=2025-12-15T10:30:05.000Z level=DEBUG msg="Compressing file" path=/target/tm
 3. **Compress** (optional): Re-encodes JPEG files at the specified quality level.
 4. **Organise by Date**: Moves files into date-based directories based on EXIF creation date (falls back to file modification time if EXIF data is unavailable).
 5. **Final Organisation**:
-   - Moves MOV files into `videos` subdirectories.
+   - Moves regular video files into `videos/` subdirectories (numbered sequentially).
+   - Moves iPhone Live Photo `.mov` files (those paired with a matching `.heic` file) into `live_videos/` subdirectories, matching the exact filename stem assigned to their paired `.heic` image.
    - Renames image files sequentially while preserving their original extensions (e.g., `2025_12_December_15_00001.jpg`, `2025_12_December_15_00002.heic`).
 6. **Cleanup**: Removes temporary directory.
 
