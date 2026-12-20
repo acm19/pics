@@ -196,18 +196,18 @@ make run ARGS="backup /path/to/organised/pics my-backup-bucket --max-concurrent 
 
 **How it works:**
 - Creates tar.gz archives of each subdirectory in a temporary location (`/tmp/<random>_pic`).
-- Counts images and videos in each directory and includes counts in the S3 object key.
+- Counts images, videos, and live videos in each directory and includes counts in the S3 object key.
 - Checks if objects already exist in S3 using MD5 hash comparison.
 - Skips upload if identical archive already exists.
 - Fails with error if object exists but hash differs (manual intervention required).
-- Uploads new archives to S3 with format: `directory-name (X images, Y videos).tar.gz`.
+- Uploads new archives to S3 with format: `directory-name (X images, Y videos, Z live videos).tar.gz`.
 - Processes directories in parallel (configurable, default 5).
 - Automatically cleans up temporary files after each upload.
 
 **S3 object naming:**
-Archives are named with image and video counts:
-- `2025 12 December 15 Vacation (42 images, 3 videos).tar.gz`
-- `2025 11 November 20 (15 images, 0 videos).tar.gz`
+Archives are named with image, video, and live video counts:
+- `2025 12 December 15 Vacation (42 images, 3 videos, 12 live videos).tar.gz`
+- `2025 11 November 20 (15 images, 0 videos, 0 live videos).tar.gz`
 
 ### Restore directories from S3
 

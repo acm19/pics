@@ -242,12 +242,18 @@ func TestBackup_BackupDirectories(t *testing.T) {
 	}
 	createTempTestFile(t, dir2, "family.jpg")
 
-	// Create videos in first directory
+	// Create videos and live videos in first directory
 	videosDir := filepath.Join(dir1, "videos")
 	if err := os.MkdirAll(videosDir, 0755); err != nil {
 		t.Fatalf("Failed to create videos directory: %v", err)
 	}
 	createTempTestFile(t, videosDir, "video1.mov")
+
+	liveVideosDir := filepath.Join(dir1, "live_videos")
+	if err := os.MkdirAll(liveVideosDir, 0755); err != nil {
+		t.Fatalf("Failed to create live_videos directory: %v", err)
+	}
+	createTempTestFile(t, liveVideosDir, "photo2.mov")
 
 	// Create backup with in-memory client
 	client := NewInMemoryS3Client()
@@ -270,8 +276,8 @@ func TestBackup_BackupDirectories(t *testing.T) {
 	}
 
 	// Verify specific keys exist
-	expectedKey1 := "2023 06 June 15 vacation (2 images, 1 videos).tar.gz"
-	expectedKey2 := "2023 12 December 25 christmas (1 images, 0 videos).tar.gz"
+	expectedKey1 := "2023 06 June 15 vacation (2 images, 1 videos, 1 live videos).tar.gz"
+	expectedKey2 := "2023 12 December 25 christmas (1 images, 0 videos, 0 live videos).tar.gz"
 
 	if _, err := client.GetObjectData(bucket, expectedKey1); err != nil {
 		t.Errorf("Expected to find %s in bucket", expectedKey1)
@@ -428,6 +434,12 @@ func TestBackup_RoundTrip(t *testing.T) {
 	}
 	createTempTestFile(t, videosDir, "video1.mov")
 
+	liveVideosDir := filepath.Join(testDir, "live_videos")
+	if err := os.MkdirAll(liveVideosDir, 0755); err != nil {
+		t.Fatalf("Failed to create live_videos directory: %v", err)
+	}
+	createTempTestFile(t, liveVideosDir, "photo2.mov")
+
 	// Backup
 	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
 		t.Fatalf("BackupDirectories failed: %v", err)
@@ -446,11 +458,13 @@ func TestBackup_RoundTrip(t *testing.T) {
 	// Verify all files were restored correctly
 	restoredDir := filepath.Join(targetDir, "2023 06 June 15 vacation")
 	restoredVideosDir := filepath.Join(restoredDir, "videos")
+	restoredLiveVideosDir := filepath.Join(restoredDir, "live_videos")
 
 	files := []string{
 		filepath.Join(restoredDir, "photo1.jpg"),
 		filepath.Join(restoredDir, "photo2.heic"),
 		filepath.Join(restoredVideosDir, "video1.mov"),
+		filepath.Join(restoredLiveVideosDir, "photo2.mov"),
 	}
 
 	for _, file := range files {

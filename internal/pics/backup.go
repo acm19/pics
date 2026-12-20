@@ -198,12 +198,12 @@ func (b *s3Backup) BackupDirectories(ctx context.Context, sourceDir, bucket stri
 	return nil
 }
 
-// countMediaFiles counts images and videos in a directory
-func (b *s3Backup) countMediaFiles(dirPath string) (images int, videos int, err error) {
+// countMediaFiles counts images, videos, and live videos in a directory
+func (b *s3Backup) countMediaFiles(dirPath string) (images int, videos int, liveVideos int, err error) {
 	// Count images
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	for _, entry := range entries {
@@ -216,26 +216,45 @@ func (b *s3Backup) countMediaFiles(dirPath string) (images int, videos int, err 
 		}
 	}
 
-	// Count videos in videos subdirectory
-	videosDir := filepath.Join(dirPath, "videos")
-	if info, err := os.Stat(videosDir); err == nil && info.IsDir() {
-		videoEntries, err := os.ReadDir(videosDir)
-		if err != nil {
-			return 0, 0, err
-		}
+	// Count regular videos in videos subdirectory
+	videos, err = b.countVideosInDir(filepath.Join(dirPath, videosDirName))
+	if err != nil {
+		return 0, 0, 0, err
+	}
 
-		for _, entry := range videoEntries {
-			if entry.IsDir() {
-				continue
-			}
-			filePath := filepath.Join(videosDir, entry.Name())
-			if b.extensions.IsVideo(filePath) {
-				videos++
-			}
+	// Count live videos in live_videos subdirectory
+	liveVideos, err = b.countVideosInDir(filepath.Join(dirPath, liveVideosDirName))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	return images, videos, liveVideos, nil
+}
+
+// countVideosInDir counts supported video files in a subdirectory if it exists
+func (b *s3Backup) countVideosInDir(dir string) (int, error) {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return 0, nil
+	}
+
+	videoEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+
+	count := 0
+	for _, entry := range videoEntries {
+		if entry.IsDir() {
+			continue
+		}
+		filePath := filepath.Join(dir, entry.Name())
+		if b.extensions.IsVideo(filePath) {
+			count++
 		}
 	}
 
-	return images, videos, nil
+	return count, nil
 }
 
 // backupDirectory backs up a single directory to S3
@@ -243,13 +262,13 @@ func (b *s3Backup) backupDirectory(ctx context.Context, sourceDir, dirName, buck
 	dirPath := filepath.Join(sourceDir, dirName)
 
 	// Count media files
-	imageCount, videoCount, err := b.countMediaFiles(dirPath)
+	imageCount, videoCount, liveVideoCount, err := b.countMediaFiles(dirPath)
 	if err != nil {
 		return fmt.Errorf("failed to count media files: %w", err)
 	}
 
 	// Build S3 key with counts
-	s3Key := fmt.Sprintf("%s (%d images, %d videos).tar.gz", dirName, imageCount, videoCount)
+	s3Key := fmt.Sprintf("%s (%d images, %d videos, %d live videos).tar.gz", dirName, imageCount, videoCount, liveVideoCount)
 
 	// Create temporary directory
 	tmpDir, cleanup, err := createTempDir(tempDirPrefix)
@@ -259,7 +278,7 @@ func (b *s3Backup) backupDirectory(ctx context.Context, sourceDir, dirName, buck
 	defer cleanup()
 
 	archivePath := filepath.Join(tmpDir, filepath.Base(s3Key))
-	logger.Info("Creating archive", "directory", dirName, "images", imageCount, "videos", videoCount)
+	logger.Info("Creating archive", "directory", dirName, "images", imageCount, "videos", videoCount, "live_videos", liveVideoCount)
 
 	if err := b.createTarGz(dirPath, archivePath); err != nil {
 		return fmt.Errorf("failed to create tar.gz: %w", err)
@@ -531,7 +550,7 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 
 // restoreObject downloads and extracts a single object from S3
 func (b *s3Backup) restoreObject(ctx context.Context, bucket, targetDir, key string) error {
-	// Extract directory name from key (remove " (X images, Y videos).tar.gz" suffix)
+	// Extract directory name from key (remove " (X images, Y videos, Z live videos).tar.gz" suffix)
 	dirName := b.extractDirNameFromKey(key)
 	if dirName == "" {
 		return fmt.Errorf("invalid or unsafe directory name in S3 key: %s", key)
@@ -629,7 +648,7 @@ func (b *s3Backup) matchesFilter(key string, filter RestoreFilter) bool {
 func (b *s3Backup) extractDirNameFromKey(key string) string {
 	// Remove ".tar.gz" extension
 	name := strings.TrimSuffix(key, ".tar.gz")
-	// Remove " (X images, Y videos)" suffix
+	// Remove " (X images, Y videos[, Z live videos])" suffix
 	if idx := strings.Index(name, " ("); idx != -1 {
 		name = name[:idx]
 	}
