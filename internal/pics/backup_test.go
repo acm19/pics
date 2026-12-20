@@ -161,14 +161,16 @@ func TestS3Backup_ExtractETag(t *testing.T) {
 
 func TestS3Backup_CountMediaFiles(t *testing.T) {
 	tests := []struct {
-		name           string
-		files          []string
-		videoFiles     []string
-		expectedImages int
-		expectedVideos int
+		name               string
+		files              []string
+		videoFiles         []string
+		liveVideoFiles     []string
+		expectedImages     int
+		expectedVideos     int
+		expectedLiveVideos int
 	}{
 		{
-			name: "with images and videos",
+			name: "with images, videos, and live videos",
 			files: []string{
 				"image1.jpg",
 				"image2.jpeg",
@@ -179,8 +181,12 @@ func TestS3Backup_CountMediaFiles(t *testing.T) {
 				"video1.mov",
 				"video2.mp4",
 			},
-			expectedImages: 3,
-			expectedVideos: 2,
+			liveVideoFiles: []string{
+				"photo.mov",
+			},
+			expectedImages:     3,
+			expectedVideos:     2,
+			expectedLiveVideos: 1,
 		},
 		{
 			name: "only images no videos directory",
@@ -188,25 +194,31 @@ func TestS3Backup_CountMediaFiles(t *testing.T) {
 				"image1.jpg",
 				"image2.jpg",
 			},
-			videoFiles:     []string{},
-			expectedImages: 2,
-			expectedVideos: 0,
+			videoFiles:         []string{},
+			liveVideoFiles:     []string{},
+			expectedImages:     2,
+			expectedVideos:     0,
+			expectedLiveVideos: 0,
 		},
 		{
-			name:           "empty directory",
-			files:          []string{},
-			videoFiles:     []string{},
-			expectedImages: 0,
-			expectedVideos: 0,
+			name:               "empty directory",
+			files:              []string{},
+			videoFiles:         []string{},
+			liveVideoFiles:     []string{},
+			expectedImages:     0,
+			expectedVideos:     0,
+			expectedLiveVideos: 0,
 		},
 		{
 			name: "videos directory with no videos",
 			files: []string{
 				"image1.jpg",
 			},
-			videoFiles:     []string{},
-			expectedImages: 1,
-			expectedVideos: 0,
+			videoFiles:         []string{},
+			liveVideoFiles:     []string{},
+			expectedImages:     1,
+			expectedVideos:     0,
+			expectedLiveVideos: 0,
 		},
 		{
 			name: "mixed supported and unsupported files",
@@ -220,8 +232,13 @@ func TestS3Backup_CountMediaFiles(t *testing.T) {
 				"clip.mov",
 				"video.avi",
 			},
-			expectedImages: 2,
-			expectedVideos: 2,
+			liveVideoFiles: []string{
+				"live1.mov",
+				"notes.txt", // Should be ignored
+			},
+			expectedImages:     2,
+			expectedVideos:     2,
+			expectedLiveVideos: 1,
 		},
 	}
 
@@ -245,11 +262,22 @@ func TestS3Backup_CountMediaFiles(t *testing.T) {
 				}
 			}
 
+			// Create live_videos subdirectory if there are live video files
+			if len(tt.liveVideoFiles) > 0 {
+				liveVideosDir := filepath.Join(tmpDir, "live_videos")
+				if err := os.MkdirAll(liveVideosDir, 0755); err != nil {
+					t.Fatalf("Failed to create live_videos directory: %v", err)
+				}
+				for _, filename := range tt.liveVideoFiles {
+					createTempTestFile(t, liveVideosDir, filename)
+				}
+			}
+
 			backup := &s3Backup{
 				extensions: NewExtensions(),
 			}
 
-			images, videos, err := backup.countMediaFiles(tmpDir)
+			images, videos, liveVideos, err := backup.countMediaFiles(tmpDir)
 
 			if err != nil {
 				t.Errorf("Expected no error, got: %v", err)
@@ -261,6 +289,10 @@ func TestS3Backup_CountMediaFiles(t *testing.T) {
 
 			if videos != tt.expectedVideos {
 				t.Errorf("Expected %d videos, got %d", tt.expectedVideos, videos)
+			}
+
+			if liveVideos != tt.expectedLiveVideos {
+				t.Errorf("Expected %d live videos, got %d", tt.expectedLiveVideos, liveVideos)
 			}
 		})
 	}
@@ -352,6 +384,11 @@ func TestS3Backup_ExtractDirNameFromKey(t *testing.T) {
 		{
 			name:     "with counts suffix",
 			key:      "2023 06 June 15 vacation (10 images, 5 videos).tar.gz",
+			expected: "2023 06 June 15 vacation",
+		},
+		{
+			name:     "with live videos counts suffix",
+			key:      "2023 06 June 15 vacation (10 images, 5 videos, 3 live videos).tar.gz",
 			expected: "2023 06 June 15 vacation",
 		},
 		{
