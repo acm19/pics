@@ -234,7 +234,13 @@ func (b *s3Backup) countMediaFiles(dirPath string) (images int, videos int, live
 // countVideosInDir counts supported video files in a subdirectory if it exists
 func (b *s3Backup) countVideosInDir(dir string) (int, error) {
 	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if !info.IsDir() {
 		return 0, nil
 	}
 

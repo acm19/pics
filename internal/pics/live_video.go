@@ -291,7 +291,11 @@ func discoverDirectoryLiveVideos(dir string, et *exiftool.Exiftool, ext Extensio
 
 	// Step 1: Pair existing files in live_videos/ first so they take precedence over root MOVs
 	liveVideosDir := filepath.Join(dir, liveVideosDirName)
-	if info, err := os.Stat(liveVideosDir); err == nil && info.IsDir() {
+	info, err := os.Stat(liveVideosDir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to stat %s directory: %w", liveVideosDirName, err)
+	}
+	if err == nil && info.IsDir() {
 		liveEntries, err := os.ReadDir(liveVideosDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read %s directory: %w", liveVideosDirName, err)

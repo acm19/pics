@@ -303,7 +303,9 @@ func (p *mediaParser) hasSiblingHEIC(filePath string, cache map[string]map[strin
 	if !cached {
 		stems = make(map[string]struct{})
 		entries, err := os.ReadDir(dir)
-		if err == nil {
+		if err != nil {
+			logger.Warn("Failed to read directory while checking for sibling HEIC files", "dir", dir, "error", err)
+		} else {
 			for _, entry := range entries {
 				if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 					continue

@@ -298,6 +298,25 @@ func TestS3Backup_CountMediaFiles(t *testing.T) {
 	}
 }
 
+func TestS3Backup_CountVideosInDir_NonDirAndStatError(t *testing.T) {
+	tmpDir := t.TempDir()
+	regularFile := filepath.Join(tmpDir, "not_a_dir")
+	createTempTestFile(t, tmpDir, "not_a_dir")
+
+	backup := &s3Backup{extensions: NewExtensions()}
+
+	// Existing regular file at videos path returns 0 without error
+	count, err := backup.countVideosInDir(regularFile)
+	if err != nil || count != 0 {
+		t.Errorf("Expected (0, nil) for regular file path, got (%d, %v)", count, err)
+	}
+
+	// Non-IsNotExist stat error (ENOTDIR) is propagated
+	if _, err := backup.countVideosInDir(filepath.Join(regularFile, "videos")); err == nil {
+		t.Error("Expected error when stat fails with non-IsNotExist error")
+	}
+}
+
 func TestS3Backup_MatchesFilter(t *testing.T) {
 	backup := &s3Backup{}
 
