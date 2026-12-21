@@ -210,4 +210,14 @@ func TestDiscoverAndRenameLiveVideos_InvalidAndErrorPaths(t *testing.T) {
 	if err := renameImagesAndLiveVideos(blockedDir, "2023_06_June_15", NewFileRenamer(et), NewExifWriter(et), et, ext, nil, nil); err == nil {
 		t.Error("Expected error when live_videos path is an existing regular file")
 	}
+
+	// Non-IsNotExist stat error on live_videos (symlink loop -> ELOOP) must return an error
+	loopDir := t.TempDir()
+	loopPath := filepath.Join(loopDir, liveVideosDirName)
+	if err := os.Symlink(loopPath, loopPath); err != nil {
+		t.Fatalf("Failed to create symlink loop: %v", err)
+	}
+	if _, err := discoverDirectoryLiveVideos(loopDir, et, ext); err == nil {
+		t.Error("Expected error when stat on live_videos fails with ELOOP")
+	}
 }

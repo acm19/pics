@@ -211,7 +211,11 @@ func (o *fileOrganiser) organiseVideos(dir string, baseName string, pairedRootMo
 	}
 
 	videosDir := filepath.Join(dir, videosDirName)
-	if info, err := os.Stat(videosDir); err == nil && info.IsDir() {
+	info, err := os.Stat(videosDir)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to stat %s directory: %w", videosDirName, err)
+	}
+	if err == nil && info.IsDir() {
 		// Incremental parse into a directory that already has videos/: move new normal videos in
 		// keeping their original names (disambiguating only on collision), then re-sort and rename all.
 		entries, err := os.ReadDir(dir)
@@ -227,7 +231,10 @@ func (o *fileOrganiser) organiseVideos(dir string, baseName string, pairedRootMo
 			if isValidFile(srcPath) != nil || !isNormalVideo(srcPath) {
 				continue
 			}
-			dstPath := uniquePathInDir(videosDir, entry.Name())
+			dstPath, err := uniquePathInDir(videosDir, entry.Name())
+			if err != nil {
+				return fmt.Errorf("failed to resolve destination path in %s: %w", videosDirName, err)
+			}
 			if err := os.Rename(srcPath, dstPath); err != nil {
 				return fmt.Errorf("failed to move video %s to %s: %w", srcPath, dstPath, err)
 			}
@@ -240,22 +247,28 @@ func (o *fileOrganiser) organiseVideos(dir string, baseName string, pairedRootMo
 		return nil
 	}
 
-	_, err := o.fileRenamer.MoveAndRenameFilesWithPattern(dir, videosDir, baseName, isNormalVideo, progressChan)
+	_, err = o.fileRenamer.MoveAndRenameFilesWithPattern(dir, videosDir, baseName, isNormalVideo, progressChan)
 	return err
 }
 
 // uniquePathInDir returns filepath.Join(dir, name) if unused, otherwise appends a numeric suffix before the extension.
-func uniquePathInDir(dir, name string) string {
+func uniquePathInDir(dir, name string) (string, error) {
 	candidate := filepath.Join(dir, name)
-	if _, err := os.Stat(candidate); os.IsNotExist(err) {
-		return candidate
+	if _, err := os.Stat(candidate); err != nil {
+		if os.IsNotExist(err) {
+			return candidate, nil
+		}
+		return "", err
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 1; ; i++ {
 		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, i, ext))
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
+		if _, err := os.Stat(candidate); err != nil {
+			if os.IsNotExist(err) {
+				return candidate, nil
+			}
+			return "", err
 		}
 	}
 }

@@ -618,3 +618,11 @@ func TestMediaParser_Parse_LiveVideosAndNormalVideos(t *testing.T) {
 		t.Errorf("Source count (%d) != target count (%d)", srcCount, dstCount)
 	}
 }
+
+func TestMediaParser_HasSiblingHEIC_UnreadableDir(t *testing.T) {
+	p := &mediaParser{extensions: NewExtensions()}
+	cache := make(map[string]map[string]struct{})
+	if p.hasSiblingHEIC("/nonexistent/dir/IMG_0001.MOV", cache) {
+		t.Error("Expected false when directory cannot be read")
+	}
+}

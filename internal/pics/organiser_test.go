@@ -487,10 +487,51 @@ func TestFileOrganiser_UniquePathInDir_AndIncrementalNoNewVideos(t *testing.T) {
 	// Test uniquePathInDir disambiguation across multiple existing collisions
 	createFile(t, tmpDir, "clip.mov")
 	createFile(t, tmpDir, "clip_1.mov")
-	got := uniquePathInDir(tmpDir, "clip.mov")
+	got, err := uniquePathInDir(tmpDir, "clip.mov")
+	if err != nil {
+		t.Fatalf("Expected no error from uniquePathInDir, got: %v", err)
+	}
 	want := filepath.Join(tmpDir, "clip_2.mov")
 	if got != want {
 		t.Errorf("Expected %s, got %s", want, got)
+	}
+
+	// Non-IsNotExist stat error (e.g. ENOTDIR when parent is a file, or ELOOP on suffixed candidate)
+	notADir := createFile(t, tmpDir, "not_a_dir")
+	if _, err := uniquePathInDir(notADir, "clip.mov"); err == nil {
+		t.Error("Expected error from uniquePathInDir when parent path is a file")
+	}
+	loopCandidate := filepath.Join(tmpDir, "clip_2.mov")
+	if err := os.Symlink(loopCandidate, loopCandidate); err != nil {
+		t.Fatalf("Failed to create symlink loop: %v", err)
+	}
+	if _, err := uniquePathInDir(tmpDir, "clip.mov"); err == nil {
+		t.Error("Expected error from uniquePathInDir when suffixed candidate stat fails with ELOOP")
+	}
+
+	// Non-IsNotExist stat error on videos/ directory in organiseVideos
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	_, loopTarget := createDirs(t, t.TempDir())
+	loopDateDir := createDateDir(t, loopTarget, "2023 06 June 15")
+	loopVideos := filepath.Join(loopDateDir, "videos")
+	if err := os.Symlink(loopVideos, loopVideos); err != nil {
+		t.Fatalf("Failed to create videos symlink loop: %v", err)
+	}
+	if err := organiser.OrganiseVideosAndRenameImages(loopTarget, nil); err == nil {
+		t.Error("Expected error when stat on videos/ fails with ELOOP")
+	}
+
+	// Non-IsNotExist stat error inside existing videos/ during incremental uniquePathInDir resolution
+	_, incTarget := createDirs(t, t.TempDir())
+	incDateDir := createDateDir(t, incTarget, "2023 06 June 15")
+	incVideos := createDateDir(t, incDateDir, "videos")
+	createFile(t, incDateDir, "dup.mov")
+	loopDup := filepath.Join(incVideos, "dup.mov")
+	if err := os.Symlink(loopDup, loopDup); err != nil {
+		t.Fatalf("Failed to create dup symlink loop: %v", err)
+	}
+	if err := organiser.OrganiseVideosAndRenameImages(incTarget, nil); err == nil {
+		t.Error("Expected error when uniquePathInDir fails inside existing videos/")
 	}
 
 	// Test incremental OrganiseVideosAndRenameImages when videos/ exists with no new normal videos
@@ -506,7 +547,6 @@ func TestFileOrganiser_UniquePathInDir_AndIncrementalNoNewVideos(t *testing.T) {
 	}
 	createFileWithDate(t, sourceDir, "ok.jpg", time.Date(2023, 6, 15, 12, 0, 0, 0, time.Local))
 
-	organiser := NewFileOrganiser(createTestExiftool(t))
 	if err := organiser.OrganiseVideosAndRenameImages(targetDir, nil); err != nil {
 		t.Fatalf("Expected no error when videos/ has no new videos, got: %v", err)
 	}
