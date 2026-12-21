@@ -480,3 +480,42 @@ func TestFileOrganiser_OrganiseVideosAndRenameImages_IncrementalPreservesExistin
 	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00001.mov"))
 	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00002.mov"))
 }
+
+func TestFileOrganiser_UniquePathInDir_AndIncrementalNoNewVideos(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Test uniquePathInDir disambiguation across multiple existing collisions
+	createFile(t, tmpDir, "clip.mov")
+	createFile(t, tmpDir, "clip_1.mov")
+	got := uniquePathInDir(tmpDir, "clip.mov")
+	want := filepath.Join(tmpDir, "clip_2.mov")
+	if got != want {
+		t.Errorf("Expected %s, got %s", want, got)
+	}
+
+	// Test incremental OrganiseVideosAndRenameImages when videos/ exists with no new normal videos
+	_, targetDir := createDirs(t, t.TempDir())
+	dateDir := createDateDir(t, targetDir, "2023 06 June 15")
+	videosDir := createDateDir(t, dateDir, "videos")
+	createFile(t, videosDir, "2023_06_June_15_00001.mov")
+	createFile(t, dateDir, "img1.jpg")
+	// Also include an empty 0-byte file in OrganiseByDate
+	sourceDir, targetDir2 := createDirs(t, t.TempDir())
+	if err := os.WriteFile(filepath.Join(sourceDir, "corrupt.heic"), []byte{}, 0644); err != nil {
+		t.Fatalf("Failed to create corrupt file: %v", err)
+	}
+	createFileWithDate(t, sourceDir, "ok.jpg", time.Date(2023, 6, 15, 12, 0, 0, 0, time.Local))
+
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	if err := organiser.OrganiseVideosAndRenameImages(targetDir, nil); err != nil {
+		t.Fatalf("Expected no error when videos/ has no new videos, got: %v", err)
+	}
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00001.jpg"))
+	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00001.mov"))
+
+	if err := organiser.OrganiseByDate(sourceDir, targetDir2, nil); err != nil {
+		t.Fatalf("Expected OrganiseByDate to skip 0-byte file cleanly, got: %v", err)
+	}
+	assertFileExists(t, filepath.Join(targetDir2, "2023 06 June 15", "ok.jpg"))
+	assertFileNotExists(t, filepath.Join(targetDir2, "2023 06 June 15", "corrupt.heic"))
+}

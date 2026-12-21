@@ -563,6 +563,11 @@ func TestMediaParser_Parse_LiveVideosAndNormalVideos(t *testing.T) {
 	}
 	createMediaFile(t, subDir, "IMG_0003.HEIC", t3) // HEIC without live video
 	createMediaFile(t, subDir, "VID_0001.MOV", t3)  // Normal video
+	// Add a dot-file, nested subdir, and a dummy-byte live MOV pair (exercises warning-and-continue on metadata write)
+	createMediaFile(t, subDir, ".DS_Store", t1)
+	createSubdir(t, subDir, "nested")
+	createMediaFile(t, subDir, "IMG_0004.HEIC", t3)
+	createMediaFile(t, subDir, "IMG_0004.MOV", t3)
 
 	et := createTestExiftool(t)
 	organiser := NewFileOrganiser(et)

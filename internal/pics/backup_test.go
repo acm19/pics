@@ -265,7 +265,7 @@ func TestS3Backup_CountMediaFiles(t *testing.T) {
 			// Create live_videos subdirectory if there are live video files
 			if len(tt.liveVideoFiles) > 0 {
 				liveVideosDir := filepath.Join(tmpDir, "live_videos")
-				if err := os.MkdirAll(liveVideosDir, 0755); err != nil {
+				if err := os.MkdirAll(filepath.Join(liveVideosDir, "nested"), 0755); err != nil {
 					t.Fatalf("Failed to create live_videos directory: %v", err)
 				}
 				for _, filename := range tt.liveVideoFiles {

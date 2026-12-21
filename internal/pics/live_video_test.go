@@ -2,6 +2,7 @@ package pics
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -90,5 +91,123 @@ func TestPairLiveVideos_RealExiftoolOriginalFileNameRecovery(t *testing.T) {
 	pairs := pairLiveVideos([]string{heicPath}, []string{crashedMovPath}, et, false)
 	if pairs[heicPath] != crashedMovPath {
 		t.Errorf("Expected %s to pair with %s via MOV OriginalFileName metadata, got %v", heicPath, crashedMovPath, pairs)
+	}
+}
+
+func TestReadMediaIdentities_NilExiftoolAndContentIdentifier(t *testing.T) {
+	// Nil exiftool still populates currentStem and isTemp cleanly
+	ids := readMediaIdentities([]string{"/dir/IMG_0001.HEIC", "/dir/.tmp_rename_1_00000.mov"}, nil)
+	if ids["/dir/IMG_0001.HEIC"].currentStem != "IMG_0001" || ids["/dir/IMG_0001.HEIC"].isTemp {
+		t.Errorf("Unexpected identity for HEIC: %+v", ids["/dir/IMG_0001.HEIC"])
+	}
+	if !ids["/dir/.tmp_rename_1_00000.mov"].isTemp {
+		t.Errorf("Expected temp file identity to have isTemp=true")
+	}
+
+	// Real exiftool extraction of ContentIdentifier from QuickTime MOV
+	tmpDir := t.TempDir()
+	movPath := createValidMOV(t, tmpDir, "IMG_0099.MOV")
+	cmd := exec.Command("exiftool", "-m", "-Keys:ContentIdentifier=UUID-LIVE-1234", "-overwrite_original", movPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Failed to write ContentIdentifier for test: %v (%s)", err, string(out))
+	}
+
+	et := createTestExiftool(t)
+	realIDs := readMediaIdentities([]string{movPath}, et)
+	if realIDs[movPath].contentID != "UUID-LIVE-1234" {
+		t.Errorf("Expected ContentIdentifier 'UUID-LIVE-1234', got %q", realIDs[movPath].contentID)
+	}
+}
+
+func TestPairLiveVideosFromIdentities_EdgeCases(t *testing.T) {
+	// Empty inputs
+	if pairs := pairLiveVideosFromIdentities(nil, []string{"/a.mov"}, nil, false); len(pairs) != 0 {
+		t.Errorf("Expected empty pairs for empty HEIC list, got %v", pairs)
+	}
+	if pairs := pairLiveVideos(nil, nil, nil, false); len(pairs) != 0 {
+		t.Errorf("Expected empty pairs for empty inputs, got %v", pairs)
+	}
+
+	// Tier 3 case-insensitive stem match (requireSameStemWhenNoUUID=true) and temp-file skip without metadata
+	h1 := "/tmp/folder-img_0001.heic"
+	hTemp := "/tmp/.tmp_rename_1_00000.heic"
+	m1 := "/tmp/folder-IMG_0001.MOV"
+	mTemp := "/tmp/.tmp_rename_1_00000.mov"
+	identities := map[string]mediaIdentity{
+		h1:    {currentStem: "folder-img_0001"},
+		hTemp: {currentStem: ".tmp_rename_1_00000", isTemp: true},
+		m1:    {currentStem: "folder-IMG_0001"},
+		mTemp: {currentStem: ".tmp_rename_1_00000", isTemp: true},
+	}
+	pairs := pairLiveVideosFromIdentities([]string{h1, hTemp}, []string{m1, mTemp}, identities, true)
+	if pairs[h1] != m1 || len(pairs) != 1 {
+		t.Errorf("Expected only case-insensitive pair %s -> %s, got %v", h1, m1, pairs)
+	}
+
+	// Same temp files with requireSameStemWhenNoUUID=false must also skip empty lookupStem cleanly
+	pairs2 := pairLiveVideosFromIdentities([]string{hTemp}, []string{mTemp}, identities, false)
+	if len(pairs2) != 0 {
+		t.Errorf("Expected no pairs for metadata-less temp files, got %v", pairs2)
+	}
+
+	// Multiple HEICs sharing same OriginalFileName exercises usedHEIC skipping in selectBestHEICCandidate
+	ha := "/dir/a.heic"
+	hb := "/dir/b.heic"
+	ma := "/dir/a.mov"
+	mb := "/dir/c.mov"
+	dupIDs := map[string]mediaIdentity{
+		ha: {originalStem: "IMG_0001", currentStem: "a"},
+		hb: {originalStem: "IMG_0001", currentStem: "b"},
+		ma: {originalStem: "IMG_0001", currentStem: "a"},
+		mb: {originalStem: "IMG_0001", currentStem: "c"},
+	}
+	dupPairs := pairLiveVideosFromIdentities([]string{ha, hb}, []string{ma, mb}, dupIDs, false)
+	if dupPairs[ha] != ma || dupPairs[hb] != mb {
+		t.Errorf("Expected %s->%s and %s->%s, got %v", ha, ma, hb, mb, dupPairs)
+	}
+}
+
+func TestDiscoverAndRenameLiveVideos_InvalidAndErrorPaths(t *testing.T) {
+	et := createTestExiftool(t)
+	ext := NewExtensions()
+
+	// Nonexistent directory
+	if _, err := discoverDirectoryLiveVideos("/nonexistent/dir/path", et, ext); err == nil {
+		t.Error("Expected error for nonexistent directory")
+	}
+	if err := renameImagesAndLiveVideos("/nonexistent/dir/path", "base", NewFileRenamer(et), NewExifWriter(et), et, ext, nil, nil); err == nil {
+		t.Error("Expected error from renameImagesAndLiveVideos for nonexistent directory")
+	}
+
+	// Directory with 0-byte files in root and live_videos/ plus a subdirectory inside live_videos/
+	tmpDir := t.TempDir()
+	liveDir := filepath.Join(tmpDir, liveVideosDirName)
+	if err := os.MkdirAll(filepath.Join(liveDir, "nested_dir"), 0755); err != nil {
+		t.Fatalf("Failed to create nested_dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "empty.heic"), []byte{}, 0644); err != nil {
+		t.Fatalf("Failed to create empty.heic: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(liveDir, "empty.mov"), []byte{}, 0644); err != nil {
+		t.Fatalf("Failed to create empty.mov: %v", err)
+	}
+	createFile(t, tmpDir, "valid.heic")
+	createFile(t, liveDir, "valid.mov")
+
+	pairing, err := discoverDirectoryLiveVideos(tmpDir, et, ext)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if len(pairing.heicToLiveMov) != 1 {
+		t.Errorf("Expected 1 valid pair, got %d", len(pairing.heicToLiveMov))
+	}
+
+	// MkdirAll failure when live_videos path is blocked by an existing regular file
+	blockedDir := t.TempDir()
+	createFile(t, blockedDir, "pic.heic")
+	createFile(t, blockedDir, "pic.mov")
+	createFile(t, blockedDir, liveVideosDirName) // Regular file blocks creating live_videos directory
+	if err := renameImagesAndLiveVideos(blockedDir, "2023_06_June_15", NewFileRenamer(et), NewExifWriter(et), et, ext, nil, nil); err == nil {
+		t.Error("Expected error when live_videos path is an existing regular file")
 	}
 }

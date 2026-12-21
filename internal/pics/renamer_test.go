@@ -507,3 +507,35 @@ func TestFileRenamer_CrashRecoveryPreservesOrderByOriginalFileName(t *testing.T)
 		t.Errorf("Expected photo_b -> trip_00002.jpg, got %+v", mappings[1])
 	}
 }
+
+func TestFileRenamer_SameDateAndSameOriginalFileNameFallsBackToPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := filepath.Join(tmpDir, "test")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatalf("Failed to create test directory: %v", err)
+	}
+
+	sameDate := parseTime(t, "2023-06-15T10:00:00Z")
+	fileA := createValidJPEGWithDate(t, testDir, "a_copy.jpg", sameDate)
+	fileB := createValidJPEGWithDate(t, testDir, "b_copy.jpg", sameDate)
+
+	et := createTestExiftool(t)
+	writer := NewExifWriter(et)
+	// Both files carry identical OriginalFileName and identical timestamps
+	if _, err := writer.WriteOriginalFileNameIfMissing(fileA, "IMG_0001.JPG"); err != nil {
+		t.Fatalf("Failed to write EXIF for fileA: %v", err)
+	}
+	if _, err := writer.WriteOriginalFileNameIfMissing(fileB, "IMG_0001.JPG"); err != nil {
+		t.Fatalf("Failed to write EXIF for fileB: %v", err)
+	}
+
+	renamer := NewFileRenamer(et)
+	ext := NewExtensions()
+	mappings, err := renamer.RenameFilesWithPatternMapping(testDir, "dup", ext.IsImage, nil)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if len(mappings) != 2 || mappings[0].OldPath != fileA || mappings[1].OldPath != fileB {
+		t.Errorf("Expected path tie-break order [fileA, fileB], got %+v", mappings)
+	}
+}

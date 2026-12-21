@@ -346,3 +346,17 @@ func TestExifWriter_SkipsTemporaryRenameFilenames(t *testing.T) {
 		t.Error("Expected temporary rename MOV filename not to be written")
 	}
 }
+
+func TestExifWriter_NilExiftoolReturnsError(t *testing.T) {
+	tmpDir := t.TempDir()
+	jpgFile := createValidJPEG(t, tmpDir, "photo.jpg")
+	movFile := createValidMOV(t, tmpDir, "live.mov")
+
+	writer := NewExifWriter(nil)
+	if _, err := writer.WriteOriginalFileNameIfMissing(jpgFile, "photo.jpg"); err == nil {
+		t.Error("Expected error when exiftool is nil for image")
+	}
+	if _, err := writer.WriteVideoOriginalFileNameIfMissing(movFile, "live.mov"); err == nil {
+		t.Error("Expected error when exiftool is nil for video")
+	}
+}
