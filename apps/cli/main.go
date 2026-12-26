@@ -48,10 +48,18 @@ var backupCmd = &cobra.Command{
 	Run:   runBackup,
 }
 
+var thawCmd = &cobra.Command{
+	Use:   "thaw BUCKET",
+	Short: "Initiate Glacier / Deep Archive thaw for S3 backups",
+	Long:  `Initiates S3 Glacier / Deep Archive restore requests for archived backup objects so they can be downloaded with 'pics restore'.`,
+	Args:  cobra.ExactArgs(1),
+	Run:   runThaw,
+}
+
 var restoreCmd = &cobra.Command{
 	Use:   "restore BUCKET TARGET_DIR",
 	Short: "Restore directories from S3",
-	Long:  `Downloads and extracts backup archives from S3 with optional date-range filtering.`,
+	Long:  `Downloads and extracts backup archives from S3 with optional date-range filtering. Archived Glacier / Deep Archive objects must be thawed first using 'pics thaw'.`,
 	Args:  cobra.ExactArgs(2),
 	Run:   runRestore,
 }
@@ -62,6 +70,8 @@ var (
 	maxConcurrent int
 	fromFilter    string
 	toFilter      string
+	thawTier      string
+	restoreDays   int
 )
 
 func init() {
@@ -72,13 +82,20 @@ func init() {
 	// Backup command flags
 	backupCmd.Flags().IntVarP(&maxConcurrent, "max-concurrent", "c", 5, "Maximum concurrent operations")
 
+	// Thaw command flags
+	thawCmd.Flags().IntVarP(&maxConcurrent, "max-concurrent", "c", 5, "Maximum concurrent operations")
+	thawCmd.Flags().StringVar(&fromFilter, "from", "", "Lower bound in format YYYY or MM/YYYY")
+	thawCmd.Flags().StringVar(&toFilter, "to", "", "Upper bound in format YYYY or MM/YYYY")
+	thawCmd.Flags().StringVar(&thawTier, "tier", "Bulk", "Glacier retrieval tier (Bulk, Standard, or Expedited)")
+	thawCmd.Flags().IntVar(&restoreDays, "restore-days", 7, "Number of days thawed objects remain downloadable")
+
 	// Restore command flags
 	restoreCmd.Flags().IntVarP(&maxConcurrent, "max-concurrent", "c", 5, "Maximum concurrent operations")
 	restoreCmd.Flags().StringVar(&fromFilter, "from", "", "Lower bound in format YYYY or MM/YYYY")
 	restoreCmd.Flags().StringVar(&toFilter, "to", "", "Upper bound in format YYYY or MM/YYYY")
 
 	// Add all subcommands
-	rootCmd.AddCommand(parseCmd, renameCmd, backupCmd, restoreCmd)
+	rootCmd.AddCommand(parseCmd, renameCmd, backupCmd, thawCmd, restoreCmd)
 
 	// Add autocomplete commands
 	rootCmd.AddCommand(completion.NewInstallCmd(rootCmd))
@@ -193,31 +210,46 @@ func runBackup(cmd *cobra.Command, args []string) {
 	logger.Info("Backup completed successfully")
 }
 
+func runThaw(cmd *cobra.Command, args []string) {
+	bucket := args[0]
+
+	filter, err := parseRestoreFilter(fromFilter, toFilter)
+	if err != nil {
+		logger.Error("Invalid date filter", "error", err)
+		os.Exit(1)
+	}
+
+	ctx := context.Background()
+	backup, err := pics.NewS3Backup(ctx)
+	if err != nil {
+		logger.Error("Failed to initialise backup", "error", err)
+		os.Exit(1)
+	}
+
+	opts := pics.ThawOptions{
+		Filter:         filter,
+		Tier:           thawTier,
+		RestoreDays:    restoreDays,
+		MaxConcurrency: maxConcurrent,
+	}
+
+	logger.Info("Starting Glacier thaw", "bucket", bucket, "tier", thawTier, "restore_days", restoreDays, "max_concurrent", maxConcurrent, "filter", filter)
+	if err := backup.ThawDirectories(ctx, bucket, opts, nil); err != nil {
+		logger.Error("Thaw failed", "error", err)
+		os.Exit(1)
+	}
+
+	logger.Info("Thaw request completed successfully")
+}
+
 func runRestore(cmd *cobra.Command, args []string) {
 	bucket := args[0]
 	targetDir := args[1]
 
-	// Parse filter
-	var filter pics.RestoreFilter
-
-	if fromFilter != "" {
-		year, month, err := parseYearMonth(fromFilter)
-		if err != nil {
-			logger.Error("Invalid FROM value (expected YYYY or MM/YYYY)", "value", fromFilter, "error", err)
-			os.Exit(1)
-		}
-		filter.FromYear = year
-		filter.FromMonth = month
-	}
-
-	if toFilter != "" {
-		year, month, err := parseYearMonth(toFilter)
-		if err != nil {
-			logger.Error("Invalid TO value (expected YYYY or MM/YYYY)", "value", toFilter, "error", err)
-			os.Exit(1)
-		}
-		filter.ToYear = year
-		filter.ToMonth = month
+	filter, err := parseRestoreFilter(fromFilter, toFilter)
+	if err != nil {
+		logger.Error("Invalid date filter", "error", err)
+		os.Exit(1)
 	}
 
 	// Validate target directory exists
@@ -244,6 +276,31 @@ func runRestore(cmd *cobra.Command, args []string) {
 	}
 
 	logger.Info("Restore completed successfully")
+}
+
+// parseRestoreFilter parses optional --from and --to date range flags.
+func parseRestoreFilter(from, to string) (pics.RestoreFilter, error) {
+	var filter pics.RestoreFilter
+
+	if from != "" {
+		year, month, err := parseYearMonth(from)
+		if err != nil {
+			return filter, fmt.Errorf("invalid FROM value %q (expected YYYY or MM/YYYY): %w", from, err)
+		}
+		filter.FromYear = year
+		filter.FromMonth = month
+	}
+
+	if to != "" {
+		year, month, err := parseYearMonth(to)
+		if err != nil {
+			return filter, fmt.Errorf("invalid TO value %q (expected YYYY or MM/YYYY): %w", to, err)
+		}
+		filter.ToYear = year
+		filter.ToMonth = month
+	}
+
+	return filter, nil
 }
 
 // parseYearMonth parses a date string in format "YYYY" or "MM/YYYY".

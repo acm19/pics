@@ -132,3 +132,20 @@ func TestParseYearMonth(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRestoreFilter(t *testing.T) {
+	filter, err := parseRestoreFilter("08/2024", "2025")
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if filter.FromYear != 2024 || filter.FromMonth != 8 || filter.ToYear != 2025 || filter.ToMonth != 0 {
+		t.Errorf("Unexpected filter: %+v", filter)
+	}
+
+	if _, err := parseRestoreFilter("bad", ""); err == nil {
+		t.Error("Expected error for invalid --from value")
+	}
+	if _, err := parseRestoreFilter("", "13/2025"); err == nil {
+		t.Error("Expected error for invalid --to value")
+	}
+}

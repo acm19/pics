@@ -21,7 +21,7 @@ For maintainers: see [RELEASING.md](RELEASING.md) for the release process.
 - Preserves file modification times.
 - Structured logging with debug mode.
 - Backup directories to S3 with deduplication (MD5 hash comparison).
-- Restore directories from S3 with date-range filtering.
+- Thaw archived Glacier / Deep Archive backups and restore directories from S3 with date-range filtering.
 
 ## Requirements
 
@@ -120,8 +120,8 @@ pics uninstall-autocomplete
 ### Supported Features
 
 Autocomplete provides suggestions for:
-- Commands: `parse`, `rename`, `backup`, `restore`
-- Flags: `--compress`, `--rate`, `--max-concurrent`, `--from`, `--to`
+- Commands: `parse`, `rename`, `backup`, `thaw`, `restore`
+- Flags: `--compress`, `--rate`, `--max-concurrent`, `--from`, `--to`, `--tier`, `--restore-days`
 - File paths and directories
 
 ## Usage
@@ -209,6 +209,25 @@ Archives are named with image, video, and live video counts:
 - `2025 12 December 15 Vacation (42 images, 3 videos, 12 live videos).tar.gz`
 - `2025 11 November 20 (15 images, 0 videos, 0 live videos).tar.gz`
 
+### Thaw archived backups in Glacier / Deep Archive
+
+Archived backups in S3 Glacier or Glacier Deep Archive must be thawed before downloading them with `pics restore`:
+
+```bash
+# Initiate Bulk thaw (cheapest, up to 48h, keeps thawed copy for 7 days)
+./pics thaw BUCKET
+
+# Thaw a specific date range using Standard tier (up to 12h) for 14 days
+./pics thaw BUCKET --from 08/2024 --to 03/2025 --tier Standard --restore-days 14
+```
+
+**Flags:**
+- `--from` - Lower bound in format `YYYY` or `MM/YYYY`.
+- `--to` - Upper bound in format `YYYY` or `MM/YYYY`.
+- `--tier` - Retrieval tier: `Bulk` (default, cheapest, up to 48h), `Standard` (up to 12h), or `Expedited` (`GLACIER` Flexible Retrieval only).
+- `--restore-days` - Number of days thawed objects remain downloadable (default: 7).
+- `--max-concurrent, -c` - Maximum concurrent thaw requests (default: 5).
+
 ### Restore directories from S3
 
 ```bash
@@ -246,6 +265,7 @@ make run ARGS="restore my-backup-bucket /path/to/restore --from 2024 --to 2025"
 **How it works:**
 - Lists all backup archives in the S3 bucket.
 - Filters based on optional date range (year/month).
+- Checks upfront whether any matching Glacier / Deep Archive objects still need thawing (instructing you to run `pics thaw` first if not ready).
 - Downloads and extracts archives in parallel (configurable, default 5).
 - Fails if a directory already exists (no overwriting).
 - Automatically cleans up temporary files after extraction.
