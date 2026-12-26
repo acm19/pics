@@ -22,8 +22,12 @@ Automatically detects your shell and installs the appropriate completion script.
 Supports bash, zsh, fish, and powershell.
 
 The completion script enables tab completion for:
-- Commands (parse, rename, backup, restore)
-- Flags (--compress, --rate, --max-concurrent, --from, --to)
+- Commands (parse, rename, backup, thaw, restore)
+- Per-command flags:
+  - parse: --compress, --rate
+  - backup: --max-concurrent
+  - thaw: --max-concurrent, --from, --to, --tier, --restore-days
+  - restore: --max-concurrent, --from, --to
 - File paths and directories`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			home, err := os.UserHomeDir()
