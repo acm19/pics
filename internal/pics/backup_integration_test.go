@@ -651,10 +651,10 @@ func TestBackup_RestoreChecksArchiveStatus(t *testing.T) {
 	client.SetStorageClass(bucket, key1, types.ObjectStorageClassGlacier)
 	client.SetStorageClass(bucket, key2, types.ObjectStorageClassDeepArchive)
 
-	// 1. Both archived -> restore fails upfront without downloading anything
+	// 1. Both archived -> restore fails upfront and instructs user to run pics thaw
 	err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 2, nil)
-	if err == nil || !strings.Contains(err.Error(), "must be thawed") {
-		t.Fatalf("Expected archived error, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "pics thaw") {
+		t.Fatalf("Expected error instructing to run 'pics thaw', got: %v", err)
 	}
 	if entries, _ := os.ReadDir(targetDir); len(entries) != 0 {
 		t.Errorf("Expected targetDir to remain empty before thaw, found %d entries", len(entries))

@@ -727,13 +727,13 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 	archivedCount := needsThaw.Load()
 	thawingCount := stillThawing.Load()
 	if archivedCount > 0 && thawingCount > 0 {
-		return fmt.Errorf("%d archived object(s) must be thawed first and %d are still thawing in Glacier; thaw them and retry once thawing completes", archivedCount, thawingCount)
+		return fmt.Errorf("%d archived object(s) must be thawed first and %d are still thawing; run 'pics thaw %s' and retry once thawing completes", archivedCount, thawingCount, bucket)
 	}
 	if archivedCount > 0 {
-		return fmt.Errorf("%d archived object(s) must be thawed in Glacier before restoring", archivedCount)
+		return fmt.Errorf("%d archived object(s) must be thawed before restoring; run 'pics thaw %s' first", archivedCount, bucket)
 	}
 	if thawingCount > 0 {
-		return fmt.Errorf("%d archived object(s) are still thawing in Glacier; retry restore once thawing completes", thawingCount)
+		return fmt.Errorf("%d archived object(s) are still thawing in Glacier; retry 'pics restore' once thawing completes", thawingCount)
 	}
 
 	logger.Info("Starting restore", "objects", len(objectsToRestore), "target", targetDir, "concurrency", maxConcurrent)
