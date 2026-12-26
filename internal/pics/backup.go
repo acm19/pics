@@ -478,7 +478,7 @@ func (b *s3Backup) createTarGz(sourceDir, targetFile string) error {
 	})
 }
 
-// uploadToS3 uploads a file to S3
+// uploadToS3 uploads a file to S3 directly into Glacier Deep Archive storage class
 func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string) error {
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -487,9 +487,10 @@ func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string)
 	defer file.Close()
 
 	_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-		Body:   file,
+		Bucket:       aws.String(bucket),
+		Key:          aws.String(key),
+		Body:         file,
+		StorageClass: types.StorageClassDeepArchive,
 	})
 
 	return err

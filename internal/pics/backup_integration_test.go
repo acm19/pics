@@ -316,6 +316,18 @@ func (c *InMemoryS3Client) CompleteThawAll(bucket string) {
 	}
 }
 
+// GetStorageClass returns the storage class recorded for an object.
+func (c *InMemoryS3Client) GetStorageClass(bucket, key string) types.ObjectStorageClass {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if bucketData, ok := c.buckets[bucket]; ok {
+		if obj, ok := bucketData[key]; ok {
+			return obj.storageClass
+		}
+	}
+	return ""
+}
+
 // GetLastRestoreRequest returns the tier and restore days from the most recent RestoreObject call.
 func (c *InMemoryS3Client) GetLastRestoreRequest(bucket, key string) (types.Tier, int32) {
 	c.mu.RLock()
@@ -390,9 +402,15 @@ func TestBackup_BackupDirectories(t *testing.T) {
 	if _, err := client.GetObjectData(bucket, expectedKey1); err != nil {
 		t.Errorf("Expected to find %s in bucket", expectedKey1)
 	}
+	if sc := client.GetStorageClass(bucket, expectedKey1); sc != types.ObjectStorageClassDeepArchive {
+		t.Errorf("Expected storage class %s, got %s", types.ObjectStorageClassDeepArchive, sc)
+	}
 
 	if _, err := client.GetObjectData(bucket, expectedKey2); err != nil {
 		t.Errorf("Expected to find %s in bucket", expectedKey2)
+	}
+	if sc := client.GetStorageClass(bucket, expectedKey2); sc != types.ObjectStorageClassDeepArchive {
+		t.Errorf("Expected storage class %s, got %s", types.ObjectStorageClassDeepArchive, sc)
 	}
 }
 
@@ -427,6 +445,12 @@ func TestBackup_RestoreDirectories(t *testing.T) {
 	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
 		t.Fatalf("BackupDirectories failed: %v", err)
 	}
+
+	// Thaw and mark ready before restoring
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, nil); err != nil {
+		t.Fatalf("ThawDirectories failed: %v", err)
+	}
+	client.CompleteThawAll(bucket)
 
 	// Restore directories
 	err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 1, nil)
@@ -490,6 +514,10 @@ func TestBackup_RestoreDirectories_WithFilter(t *testing.T) {
 		FromYear: 2023,
 		ToYear:   2023,
 	}
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Filter: filter}, nil); err != nil {
+		t.Fatalf("ThawDirectories failed: %v", err)
+	}
+	client.CompleteThawAll(bucket)
 	err := backup.RestoreDirectories(testCtx, bucket, targetDir, filter, 1, nil)
 
 	if err != nil {
@@ -557,6 +585,12 @@ func TestBackup_RoundTrip(t *testing.T) {
 	if client.GetObjectCount(bucket) != 1 {
 		t.Fatalf("Expected 1 object in bucket, got: %d", client.GetObjectCount(bucket))
 	}
+
+	// Thaw and complete thaw before restoring
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, nil); err != nil {
+		t.Fatalf("ThawDirectories failed: %v", err)
+	}
+	client.CompleteThawAll(bucket)
 
 	// Restore
 	if err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 1, nil); err != nil {
@@ -684,6 +718,17 @@ func TestBackup_RestoreChecksArchiveStatus(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(targetDir, "2024 01 January 01 newyear", "photo.jpg")); err != nil {
 		t.Error("Expected 2024 directory to be restored")
+	}
+
+	// 5. Standard storage class object restores directly without thawing
+	client.SetStorageClass(bucket, key2, types.ObjectStorageClassStandard)
+	client.SetRestoreHeader(bucket, key2, "")
+	stdTarget := filepath.Join(tmpDir, "std_restored")
+	if err := os.MkdirAll(stdTarget, 0755); err != nil {
+		t.Fatalf("Failed to create stdTarget: %v", err)
+	}
+	if err := backup.RestoreDirectories(testCtx, bucket, stdTarget, RestoreFilter{FromYear: 2024}, 1, nil); err != nil {
+		t.Fatalf("Expected Standard object to restore directly without thawing, got: %v", err)
 	}
 }
 

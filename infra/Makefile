@@ -101,7 +101,7 @@ help:
 	@echo "  STACK_NAME          - CloudFormation stack name (default: pics-backup)"
 	@echo "  BUCKET_NAME         - S3 bucket name (default: auto-generated)"
 	@echo "  ENABLE_VERSIONING   - Enable versioning (default: false)"
-	@echo "  GLACIER_TRANSITION_DAYS - Days before Glacier transition (default: 90)"
+	@echo "  GLACIER_TRANSITION_DAYS - Days before Glacier Deep Archive transition (default: 90)"
 	@echo ""
 	@echo "Examples:"
 	@echo "  make deploy"

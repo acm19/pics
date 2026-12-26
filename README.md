@@ -20,7 +20,7 @@ For maintainers: see [RELEASING.md](RELEASING.md) for the release process.
 - Renames images sequentially (preserves original file extensions).
 - Preserves file modification times.
 - Structured logging with debug mode.
-- Backup directories to S3 with deduplication (MD5 hash comparison).
+- Backup directories to S3 Glacier Deep Archive with deduplication (MD5 hash comparison).
 - Thaw archived Glacier / Deep Archive backups and restore directories from S3 with date-range filtering.
 
 ## Requirements
@@ -204,7 +204,7 @@ make run ARGS="backup /path/to/organised/pics my-backup-bucket --max-concurrent 
 - Checks if objects already exist in S3 using MD5 hash comparison.
 - Skips upload if identical archive already exists.
 - Fails with error if object exists but hash differs (manual intervention required).
-- Uploads new archives to S3 with format: `directory-name (X images, Y videos, Z live videos).tar.gz`.
+- Uploads new archives to S3 directly into Glacier Deep Archive (`DEEP_ARCHIVE`) with format: `directory-name (X images, Y videos, Z live videos).tar.gz`.
 - Processes directories in parallel (configurable, default 5).
 - Automatically cleans up temporary files after each upload.
 
