@@ -17,7 +17,7 @@ Parameters:
 
   TransitionToGlacierDays:
     Type: Number
-    Description: Number of days before transitioning objects to Glacier (0 to disable)
+    Description: Number of days before transitioning objects to Glacier Deep Archive (0 to disable)
     Default: 30
     MinValue: 0
 
@@ -48,7 +48,7 @@ Resources:
             Status: !If [EnableGlacierTransition, Enabled, Disabled]
             Transitions:
               - TransitionInDays: !Ref TransitionToGlacierDays
-                StorageClass: GLACIER
+                StorageClass: DEEP_ARCHIVE
       Tags:
         - Key: Purpose
           Value: pics-backup
