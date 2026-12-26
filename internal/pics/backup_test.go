@@ -544,6 +544,28 @@ func TestIsNotFoundError_APIError(t *testing.T) {
 	}
 }
 
+func TestParseRestoreHeader(t *testing.T) {
+	tests := []struct {
+		name     string
+		header   *string
+		expected archiveState
+	}{
+		{"nil header", nil, archiveStateArchived},
+		{"empty header", stringPtr(""), archiveStateArchived},
+		{"thawing", stringPtr(`ongoing-request="true"`), archiveStateThawing},
+		{"ready", stringPtr(`ongoing-request="false", expiry-date="Fri, 01 Jan 2027 00:00:00 GMT"`), archiveStateReady},
+		{"unrecognised", stringPtr("unexpected"), archiveStateArchived},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseRestoreHeader(tt.header); got != tt.expected {
+				t.Errorf("parseRestoreHeader() = %v, expected %v", got, tt.expected)
+			}
+		})
+	}
+}
+
 func TestS3Backup_BackupWithProgressChannel(t *testing.T) {
 	client := NewInMemoryS3Client()
 
