@@ -566,6 +566,65 @@ func TestParseRestoreHeader(t *testing.T) {
 	}
 }
 
+func TestDefaultThawOptions(t *testing.T) {
+	opts := DefaultThawOptions()
+	if opts.Tier != ThawTierBulk {
+		t.Errorf("Expected default Tier %q, got %q", ThawTierBulk, opts.Tier)
+	}
+	if opts.RestoreDays != 7 {
+		t.Errorf("Expected default RestoreDays 7, got %d", opts.RestoreDays)
+	}
+	if opts.MaxConcurrency != 5 {
+		t.Errorf("Expected default MaxConcurrency 5, got %d", opts.MaxConcurrency)
+	}
+}
+
+func TestParseThawTier(t *testing.T) {
+	tests := []struct {
+		input     ThawTier
+		expected  types.Tier
+		expectErr bool
+	}{
+		{"", types.TierBulk, false},
+		{"bulk", types.TierBulk, false},
+		{ThawTierBulk, types.TierBulk, false},
+		{"STANDARD", types.TierStandard, false},
+		{ThawTierExpedited, types.TierExpedited, false},
+		{"instant", "", true},
+	}
+
+	for _, tt := range tests {
+		got, err := parseThawTier(tt.input)
+		if tt.expectErr {
+			if err == nil {
+				t.Errorf("Expected error for tier %q, got nil", tt.input)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("Unexpected error for tier %q: %v", tt.input, err)
+		}
+		if got != tt.expected {
+			t.Errorf("parseThawTier(%q) = %q, expected %q", tt.input, got, tt.expected)
+		}
+	}
+}
+
+func TestIsRestoreAlreadyInProgressError(t *testing.T) {
+	if isRestoreAlreadyInProgressError(nil) {
+		t.Error("Expected false for nil error")
+	}
+	if !isRestoreAlreadyInProgressError(&mockAPIError{code: "RestoreAlreadyInProgress"}) {
+		t.Error("Expected true for RestoreAlreadyInProgress API error")
+	}
+	if isRestoreAlreadyInProgressError(&mockAPIError{code: "OtherError"}) {
+		t.Error("Expected false for unrelated API error")
+	}
+	if !isRestoreAlreadyInProgressError(fmt.Errorf("wrapped: RestoreAlreadyInProgress")) {
+		t.Error("Expected true for error message containing RestoreAlreadyInProgress")
+	}
+}
+
 func TestS3Backup_BackupWithProgressChannel(t *testing.T) {
 	client := NewInMemoryS3Client()
 
