@@ -31,6 +31,8 @@ type s3Object struct {
 	etag          string
 	storageClass  types.ObjectStorageClass
 	restoreHeader string
+	lastTier      types.Tier
+	lastDays      int32
 }
 
 // NewInMemoryS3Client creates a new in-memory S3 client
@@ -168,6 +170,44 @@ func (c *InMemoryS3Client) HeadObject(ctx context.Context, params *s3.HeadObject
 	return out, nil
 }
 
+// RestoreObject initiates a Glacier / Deep Archive thaw in memory
+func (c *InMemoryS3Client) RestoreObject(ctx context.Context, params *s3.RestoreObjectInput, optFns ...func(*s3.Options)) (*s3.RestoreObjectOutput, error) {
+	if params.Bucket == nil || params.Key == nil {
+		return nil, fmt.Errorf("bucket and key are required")
+	}
+
+	bucket := *params.Bucket
+	key := *params.Key
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	bucketData, exists := c.buckets[bucket]
+	if !exists {
+		return nil, &types.NoSuchBucket{Message: stringPtr("bucket does not exist")}
+	}
+	obj, exists := bucketData[key]
+	if !exists {
+		return nil, &types.NotFound{Message: stringPtr("key does not exist")}
+	}
+
+	if obj.restoreHeader == `ongoing-request="true"` {
+		return nil, &mockAPIError{code: "RestoreAlreadyInProgress"}
+	}
+
+	if params.RestoreRequest != nil {
+		if params.RestoreRequest.Days != nil {
+			obj.lastDays = *params.RestoreRequest.Days
+		}
+		if params.RestoreRequest.GlacierJobParameters != nil {
+			obj.lastTier = params.RestoreRequest.GlacierJobParameters.Tier
+		}
+	}
+
+	obj.restoreHeader = `ongoing-request="true"`
+	return &s3.RestoreObjectOutput{}, nil
+}
+
 // ListObjectsV2 lists objects in a bucket
 func (c *InMemoryS3Client) ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	if params.Bucket == nil {
@@ -274,6 +314,18 @@ func (c *InMemoryS3Client) CompleteThawAll(bucket string) {
 			}
 		}
 	}
+}
+
+// GetLastRestoreRequest returns the tier and restore days from the most recent RestoreObject call.
+func (c *InMemoryS3Client) GetLastRestoreRequest(bucket, key string) (types.Tier, int32) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if bucketData, ok := c.buckets[bucket]; ok {
+		if obj, ok := bucketData[key]; ok {
+			return obj.lastTier, obj.lastDays
+		}
+	}
+	return "", 0
 }
 
 // Integration tests
@@ -637,9 +689,10 @@ func TestBackup_RestoreChecksArchiveStatus(t *testing.T) {
 
 type faultInjectingS3Client struct {
 	*InMemoryS3Client
-	listErr   error
-	headErr   error
-	nilKeyObj bool
+	listErr    error
+	headErr    error
+	restoreErr error
+	nilKeyObj  bool
 }
 
 func (f *faultInjectingS3Client) ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -661,6 +714,13 @@ func (f *faultInjectingS3Client) HeadObject(ctx context.Context, params *s3.Head
 		return nil, f.headErr
 	}
 	return f.InMemoryS3Client.HeadObject(ctx, params, optFns...)
+}
+
+func (f *faultInjectingS3Client) RestoreObject(ctx context.Context, params *s3.RestoreObjectInput, optFns ...func(*s3.Options)) (*s3.RestoreObjectOutput, error) {
+	if f.restoreErr != nil {
+		return nil, f.restoreErr
+	}
+	return f.InMemoryS3Client.RestoreObject(ctx, params, optFns...)
 }
 
 func TestBackup_RestoreArchiveCheckErrorPaths(t *testing.T) {
@@ -717,4 +777,142 @@ func TestBackup_RestoreArchiveCheckErrorPaths(t *testing.T) {
 		t.Error("Expected error when HeadObject fails during archive check")
 	}
 	client.headErr = nil
+}
+
+func TestBackup_ThawDirectories(t *testing.T) {
+	client := NewInMemoryS3Client()
+	backup := &s3Backup{
+		client:     client,
+		extensions: NewExtensions(),
+	}
+
+	bucket := "test-bucket"
+	tmpDir := t.TempDir()
+	sourceDir := filepath.Join(tmpDir, "source")
+
+	dir1 := filepath.Join(sourceDir, "2023 06 June 15 vacation")
+	dir2 := filepath.Join(sourceDir, "2024 02 February 10 ski")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("Failed to create dir: %v", err)
+		}
+		createTempTestFile(t, d, "photo.jpg")
+	}
+
+	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 2, nil); err != nil {
+		t.Fatalf("BackupDirectories failed: %v", err)
+	}
+
+	key2023 := "2023 06 June 15 vacation (1 images, 0 videos, 0 live videos).tar.gz"
+	key2024 := "2024 02 February 10 ski (1 images, 0 videos, 0 live videos).tar.gz"
+	client.SetStorageClass(bucket, key2023, types.ObjectStorageClassDeepArchive)
+	client.SetStorageClass(bucket, key2024, types.ObjectStorageClassDeepArchive)
+
+	// Validation errors
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Tier: "invalid"}, nil); err == nil {
+		t.Error("Expected error for invalid retrieval tier")
+	}
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{RestoreDays: -1}, nil); err == nil {
+		t.Error("Expected error for negative RestoreDays")
+	}
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Tier: "Expedited"}, nil); err == nil {
+		t.Error("Expected error for Expedited tier on DEEP_ARCHIVE object")
+	}
+
+	// No matching objects returns nil cleanly
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Filter: RestoreFilter{FromYear: 2099}}, nil); err != nil {
+		t.Errorf("Expected nil when no objects match filter, got: %v", err)
+	}
+
+	// Default thaw on 2023 uses Bulk tier and 7 restore days
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Filter: RestoreFilter{FromYear: 2023, ToYear: 2023}}, nil); err != nil {
+		t.Fatalf("ThawDirectories failed: %v", err)
+	}
+	tier, days := client.GetLastRestoreRequest(bucket, key2023)
+	if tier != types.TierBulk || days != 7 {
+		t.Errorf("Expected default Bulk tier and 7 days, got tier=%s days=%d", tier, days)
+	}
+
+	// Thawing all skips already-thawing 2023 and initiates 2024 with Standard/14d + progress events
+	progressChan := make(chan ProgressEvent, 10)
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Tier: "Standard", RestoreDays: 14, MaxConcurrency: 2}, progressChan); err != nil {
+		t.Fatalf("Expected Standard thaw to succeed, got: %v", err)
+	}
+	close(progressChan)
+	var events []ProgressEvent
+	for ev := range progressChan {
+		events = append(events, ev)
+	}
+	if len(events) != 2 || events[0].Stage != "thawing" {
+		t.Errorf("Expected 2 thawing progress events, got %+v", events)
+	}
+	tier, days = client.GetLastRestoreRequest(bucket, key2024)
+	if tier != types.TierStandard || days != 14 {
+		t.Errorf("Expected Standard tier and 14 days for 2024, got tier=%s days=%d", tier, days)
+	}
+
+	// Complete thaw -> ThawDirectories skips already-ready objects cleanly
+	client.CompleteThawAll(bucket)
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, nil); err != nil {
+		t.Fatalf("ThawDirectories on already-thawed objects failed: %v", err)
+	}
+
+	// Expedited succeeds on GLACIER (Flexible Retrieval)
+	client.SetStorageClass(bucket, key2024, types.ObjectStorageClassGlacier)
+	client.SetRestoreHeader(bucket, key2024, "")
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Filter: RestoreFilter{FromYear: 2024}, Tier: "Expedited"}, nil); err != nil {
+		t.Fatalf("Expected Expedited thaw to succeed on GLACIER object, got: %v", err)
+	}
+}
+
+func TestBackup_ThawErrorPaths(t *testing.T) {
+	baseClient := NewInMemoryS3Client()
+	client := &faultInjectingS3Client{InMemoryS3Client: baseClient}
+	backup := &s3Backup{
+		client:     client,
+		extensions: NewExtensions(),
+	}
+
+	bucket := "test-bucket"
+	tmpDir := t.TempDir()
+	sourceDir := filepath.Join(tmpDir, "source")
+	dir1 := filepath.Join(sourceDir, "2023 06 June 15 vacation")
+	if err := os.MkdirAll(dir1, 0755); err != nil {
+		t.Fatalf("Failed to create dir1: %v", err)
+	}
+	createTempTestFile(t, dir1, "photo.jpg")
+
+	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+		t.Fatalf("BackupDirectories failed: %v", err)
+	}
+	key := "2023 06 June 15 vacation (1 images, 0 videos, 0 live videos).tar.gz"
+	client.SetStorageClass(bucket, key, types.ObjectStorageClassDeepArchive)
+
+	// ListObjectsV2 error propagates
+	client.listErr = fmt.Errorf("list access denied")
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, nil); err == nil {
+		t.Error("Expected error from ThawDirectories when ListObjectsV2 fails")
+	}
+	client.listErr = nil
+
+	// HeadObject error propagates
+	client.headErr = fmt.Errorf("head access denied")
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, nil); err == nil {
+		t.Error("Expected error from ThawDirectories when HeadObject fails")
+	}
+	client.headErr = nil
+
+	// RestoreAlreadyInProgress race is idempotent, and full progress channel drops events without blocking
+	client.restoreErr = &mockAPIError{code: "RestoreAlreadyInProgress"}
+	unbuffered := make(chan ProgressEvent)
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, unbuffered); err != nil {
+		t.Errorf("Expected RestoreAlreadyInProgress race to succeed idempotently, got: %v", err)
+	}
+
+	// Unexpected RestoreObject error fails ThawDirectories
+	client.restoreErr = fmt.Errorf("restore throttled")
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, nil); err == nil {
+		t.Error("Expected error from ThawDirectories when RestoreObject fails")
+	}
+	client.restoreErr = nil
 }
