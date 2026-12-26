@@ -474,9 +474,33 @@ func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string)
 	return err
 }
 
-// RestoreDirectories restores directories from S3 to target directory
-func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir string, filter RestoreFilter, maxConcurrent int, progressChan chan<- ProgressEvent) error {
-	// List all objects in bucket
+type archiveState int
+
+const (
+	archiveStateReady archiveState = iota
+	archiveStateArchived
+	archiveStateThawing
+)
+
+func isArchivedStorageClass(sc types.ObjectStorageClass) bool {
+	return sc == types.ObjectStorageClassGlacier || sc == types.ObjectStorageClassDeepArchive
+}
+
+func parseRestoreHeader(restore *string) archiveState {
+	if restore == nil || *restore == "" {
+		return archiveStateArchived
+	}
+	if strings.Contains(*restore, `ongoing-request="false"`) {
+		return archiveStateReady
+	}
+	if strings.Contains(*restore, `ongoing-request="true"`) {
+		return archiveStateThawing
+	}
+	return archiveStateArchived
+}
+
+// listFilteredObjects lists all S3 objects in bucket matching filter.
+func (b *s3Backup) listFilteredObjects(ctx context.Context, bucket string, filter RestoreFilter) ([]types.Object, error) {
 	logger.Info("Listing objects in S3 bucket", "bucket", bucket)
 	var allObjects []types.Object
 	paginator := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{
@@ -486,25 +510,83 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("failed to list objects: %w", err)
+			return nil, fmt.Errorf("failed to list objects: %w", err)
 		}
 		allObjects = append(allObjects, page.Contents...)
 	}
 
-	// Filter objects based on date range
-	var objectsToRestore []types.Object
+	var matched []types.Object
 	for _, obj := range allObjects {
 		if obj.Key == nil {
 			continue
 		}
 		if b.matchesFilter(*obj.Key, filter) {
-			objectsToRestore = append(objectsToRestore, obj)
+			matched = append(matched, obj)
 		}
+	}
+
+	return matched, nil
+}
+
+// getArchiveStatus returns whether an S3 object is ready to download, archived, or currently thawing.
+func (b *s3Backup) getArchiveStatus(ctx context.Context, bucket string, obj types.Object) (archiveState, error) {
+	if !isArchivedStorageClass(obj.StorageClass) {
+		return archiveStateReady, nil
+	}
+
+	headOut, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    obj.Key,
+	})
+	if err != nil {
+		logger.Error("Failed to check archive status", "key", *obj.Key, "error", err)
+		return archiveStateArchived, fmt.Errorf("failed to check restore status for %s: %w", *obj.Key, err)
+	}
+
+	return parseRestoreHeader(headOut.Restore), nil
+}
+
+// RestoreDirectories restores directories from S3 to target directory
+func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir string, filter RestoreFilter, maxConcurrent int, progressChan chan<- ProgressEvent) error {
+	objectsToRestore, err := b.listFilteredObjects(ctx, bucket, filter)
+	if err != nil {
+		return err
 	}
 
 	if len(objectsToRestore) == 0 {
 		logger.Info("No objects found matching filter")
 		return nil
+	}
+
+	// Verify upfront that all archived objects are thawed before downloading anything
+	var needsThaw atomic.Int64
+	var stillThawing atomic.Int64
+	if err := runWorkerPool(objectsToRestore, maxConcurrent, func(obj types.Object) error {
+		state, err := b.getArchiveStatus(ctx, bucket, obj)
+		if err != nil {
+			return err
+		}
+		switch state {
+		case archiveStateArchived:
+			needsThaw.Add(1)
+		case archiveStateThawing:
+			stillThawing.Add(1)
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to check archive status: %w", err)
+	}
+
+	archivedCount := needsThaw.Load()
+	thawingCount := stillThawing.Load()
+	if archivedCount > 0 && thawingCount > 0 {
+		return fmt.Errorf("%d archived object(s) must be thawed first and %d are still thawing in Glacier; thaw them and retry once thawing completes", archivedCount, thawingCount)
+	}
+	if archivedCount > 0 {
+		return fmt.Errorf("%d archived object(s) must be thawed in Glacier before restoring", archivedCount)
+	}
+	if thawingCount > 0 {
+		return fmt.Errorf("%d archived object(s) are still thawing in Glacier; retry restore once thawing completes", thawingCount)
 	}
 
 	logger.Info("Starting restore", "objects", len(objectsToRestore), "target", targetDir, "concurrency", maxConcurrent)
@@ -514,7 +596,7 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 	totalObjects := len(objectsToRestore)
 
 	// Run worker pool
-	err := runWorkerPool(objectsToRestore, maxConcurrent, func(obj types.Object) error {
+	err = runWorkerPool(objectsToRestore, maxConcurrent, func(obj types.Object) error {
 		logger.Debug("Processing object", "key", *obj.Key)
 
 		// Increment processed count
