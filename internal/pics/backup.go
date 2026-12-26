@@ -35,12 +35,15 @@ type S3ClientInterface interface {
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 	HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	RestoreObject(ctx context.Context, params *s3.RestoreObjectInput, optFns ...func(*s3.Options)) (*s3.RestoreObjectOutput, error)
 }
 
 // Backup defines the interface for backing up and restoring directories
 type Backup interface {
 	// BackupDirectories backs up all subdirectories in the source directory
 	BackupDirectories(ctx context.Context, sourceDir, bucket string, maxConcurrent int, progressChan chan<- ProgressEvent) error
+	// ThawDirectories initiates Glacier / Deep Archive restore requests for matching archived objects
+	ThawDirectories(ctx context.Context, bucket string, opts ThawOptions, progressChan chan<- ProgressEvent) error
 	// RestoreDirectories restores directories to target directory
 	RestoreDirectories(ctx context.Context, bucket, targetDir string, filter RestoreFilter, maxConcurrent int, progressChan chan<- ProgressEvent) error
 }
@@ -499,6 +502,30 @@ func parseRestoreHeader(restore *string) archiveState {
 	return archiveStateArchived
 }
 
+func parseThawTier(tier string) (types.Tier, error) {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "", "bulk":
+		return types.TierBulk, nil
+	case "standard":
+		return types.TierStandard, nil
+	case "expedited":
+		return types.TierExpedited, nil
+	default:
+		return "", fmt.Errorf("invalid retrieval tier %q (expected Bulk, Standard, or Expedited)", tier)
+	}
+}
+
+func isRestoreAlreadyInProgressError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "RestoreAlreadyInProgress" {
+		return true
+	}
+	return strings.Contains(err.Error(), "RestoreAlreadyInProgress")
+}
+
 // listFilteredObjects lists all S3 objects in bucket matching filter.
 func (b *s3Backup) listFilteredObjects(ctx context.Context, bucket string, filter RestoreFilter) ([]types.Object, error) {
 	logger.Info("Listing objects in S3 bucket", "bucket", bucket)
@@ -544,6 +571,126 @@ func (b *s3Backup) getArchiveStatus(ctx context.Context, bucket string, obj type
 	}
 
 	return parseRestoreHeader(headOut.Restore), nil
+}
+
+// ThawDirectories initiates Glacier / Deep Archive restore requests for matching archived objects.
+func (b *s3Backup) ThawDirectories(ctx context.Context, bucket string, opts ThawOptions, progressChan chan<- ProgressEvent) error {
+	tier, err := parseThawTier(opts.Tier)
+	if err != nil {
+		return err
+	}
+
+	restoreDays := opts.RestoreDays
+	if restoreDays == 0 {
+		restoreDays = 7
+	}
+	if restoreDays < 0 {
+		return fmt.Errorf("restore days must be positive, got %d", restoreDays)
+	}
+
+	maxConcurrent := opts.MaxConcurrency
+	if maxConcurrent <= 0 {
+		maxConcurrent = 5
+	}
+
+	objectsToThaw, err := b.listFilteredObjects(ctx, bucket, opts.Filter)
+	if err != nil {
+		return err
+	}
+
+	if len(objectsToThaw) == 0 {
+		logger.Info("No objects found matching filter")
+		return nil
+	}
+
+	if tier == types.TierExpedited {
+		for _, obj := range objectsToThaw {
+			if obj.StorageClass == types.ObjectStorageClassDeepArchive {
+				return fmt.Errorf("Expedited retrieval tier is not supported for DEEP_ARCHIVE object %q (use Bulk or Standard)", *obj.Key)
+			}
+		}
+	}
+
+	logger.Info("Starting Glacier thaw", "objects", len(objectsToThaw), "bucket", bucket, "tier", tier, "restore_days", restoreDays, "concurrency", maxConcurrent)
+
+	var processedCount atomic.Int64
+	var requestedCount atomic.Int64
+	var inProgressCount atomic.Int64
+	var alreadyReadyCount atomic.Int64
+	totalObjects := len(objectsToThaw)
+
+	err = runWorkerPool(objectsToThaw, maxConcurrent, func(obj types.Object) error {
+		key := *obj.Key
+		processedCount.Add(1)
+
+		if progressChan != nil {
+			current := processedCount.Load()
+			select {
+			case progressChan <- ProgressEvent{
+				Stage:   "thawing",
+				Current: int(current),
+				Total:   totalObjects,
+				Message: fmt.Sprintf("Checking thaw status %d of %d", current, totalObjects),
+				File:    key,
+			}:
+			default:
+				logger.Debug("Progress event dropped (channel full)", "stage", "thawing")
+			}
+		}
+
+		state, err := b.getArchiveStatus(ctx, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		switch state {
+		case archiveStateReady:
+			alreadyReadyCount.Add(1)
+			logger.Info("Object is already readable, skipping thaw", "key", key)
+			return nil
+		case archiveStateThawing:
+			inProgressCount.Add(1)
+			logger.Info("Object thaw already in progress", "key", key)
+			return nil
+		}
+
+		_, err = b.client.RestoreObject(ctx, &s3.RestoreObjectInput{
+			Bucket: aws.String(bucket),
+			Key:    aws.String(key),
+			RestoreRequest: &types.RestoreRequest{
+				Days: aws.Int32(int32(restoreDays)),
+				GlacierJobParameters: &types.GlacierJobParameters{
+					Tier: tier,
+				},
+			},
+		})
+		if err != nil {
+			if isRestoreAlreadyInProgressError(err) {
+				inProgressCount.Add(1)
+				logger.Info("Object thaw already in progress", "key", key)
+				return nil
+			}
+			logger.Error("Failed to initiate thaw", "key", key, "error", err)
+			return fmt.Errorf("object %s: %w", key, err)
+		}
+
+		requestedCount.Add(1)
+		logger.Info("Initiated Glacier thaw", "key", key, "tier", tier, "restore_days", restoreDays)
+		return nil
+	})
+
+	if err != nil {
+		logger.Error("Thaw completed with errors", "error", err)
+		return err
+	}
+
+	logger.Info("Thaw check complete",
+		"requested", requestedCount.Load(),
+		"in_progress", inProgressCount.Load(),
+		"already_ready", alreadyReadyCount.Load(),
+		"tier", tier,
+		"restore_days", restoreDays)
+	return nil
 }
 
 // RestoreDirectories restores directories from S3 to target directory
