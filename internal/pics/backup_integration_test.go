@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -26,8 +27,10 @@ type InMemoryS3Client struct {
 }
 
 type s3Object struct {
-	data []byte
-	etag string
+	data          []byte
+	etag          string
+	storageClass  types.ObjectStorageClass
+	restoreHeader string
 }
 
 // NewInMemoryS3Client creates a new in-memory S3 client
@@ -65,9 +68,14 @@ func (c *InMemoryS3Client) PutObject(ctx context.Context, params *s3.PutObjectIn
 	}
 
 	// Store object
+	storageClass := types.ObjectStorageClassStandard
+	if params.StorageClass != "" {
+		storageClass = types.ObjectStorageClass(params.StorageClass)
+	}
 	c.buckets[bucket][key] = &s3Object{
-		data: data,
-		etag: etag,
+		data:         data,
+		etag:         etag,
+		storageClass: storageClass,
 	}
 
 	etagWithQuotes := fmt.Sprintf("\"%s\"", etag)
@@ -99,6 +107,12 @@ func (c *InMemoryS3Client) GetObject(ctx context.Context, params *s3.GetObjectIn
 	if !exists {
 		return nil, &types.NotFound{
 			Message: stringPtr("key does not exist"),
+		}
+	}
+
+	if isArchivedStorageClass(obj.storageClass) && parseRestoreHeader(&obj.restoreHeader) != archiveStateReady {
+		return nil, &types.InvalidObjectState{
+			Message: stringPtr("The operation is not valid for the object's storage class"),
 		}
 	}
 
@@ -142,10 +156,16 @@ func (c *InMemoryS3Client) HeadObject(ctx context.Context, params *s3.HeadObject
 
 	contentLength := int64(len(obj.data))
 	etagWithQuotes := fmt.Sprintf("\"%s\"", obj.etag)
-	return &s3.HeadObjectOutput{
+	out := &s3.HeadObjectOutput{
 		ContentLength: &contentLength,
 		ETag:          &etagWithQuotes,
-	}, nil
+		StorageClass:  types.StorageClass(obj.storageClass),
+	}
+	if obj.restoreHeader != "" {
+		restoreCopy := obj.restoreHeader
+		out.Restore = &restoreCopy
+	}
+	return out, nil
 }
 
 // ListObjectsV2 lists objects in a bucket
@@ -173,9 +193,10 @@ func (c *InMemoryS3Client) ListObjectsV2(ctx context.Context, params *s3.ListObj
 		etagWithQuotes := fmt.Sprintf("\"%s\"", obj.etag)
 		size := int64(len(obj.data))
 		objects = append(objects, types.Object{
-			Key:  &keyCopy,
-			ETag: &etagWithQuotes,
-			Size: &size,
+			Key:          &keyCopy,
+			ETag:         &etagWithQuotes,
+			Size:         &size,
+			StorageClass: obj.storageClass,
 		})
 	}
 
@@ -218,6 +239,41 @@ func (c *InMemoryS3Client) GetObjectData(bucket, key string) ([]byte, error) {
 	dataCopy := make([]byte, len(obj.data))
 	copy(dataCopy, obj.data)
 	return dataCopy, nil
+}
+
+// SetStorageClass overrides an object's storage class for testing.
+func (c *InMemoryS3Client) SetStorageClass(bucket, key string, sc types.ObjectStorageClass) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if bucketData, ok := c.buckets[bucket]; ok {
+		if obj, ok := bucketData[key]; ok {
+			obj.storageClass = sc
+		}
+	}
+}
+
+// SetRestoreHeader overrides an object's S3 Restore header for testing.
+func (c *InMemoryS3Client) SetRestoreHeader(bucket, key, header string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if bucketData, ok := c.buckets[bucket]; ok {
+		if obj, ok := bucketData[key]; ok {
+			obj.restoreHeader = header
+		}
+	}
+}
+
+// CompleteThawAll marks all archived objects in bucket as thawed and ready for download.
+func (c *InMemoryS3Client) CompleteThawAll(bucket string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if bucketData, ok := c.buckets[bucket]; ok {
+		for _, obj := range bucketData {
+			if isArchivedStorageClass(obj.storageClass) {
+				obj.restoreHeader = `ongoing-request="false", expiry-date="Fri, 01 Jan 2027 00:00:00 GMT"`
+			}
+		}
+	}
 }
 
 // Integration tests
@@ -506,4 +562,159 @@ func TestBackup_Deduplication(t *testing.T) {
 	if client.GetObjectCount(bucket) != 1 {
 		t.Errorf("Expected 1 object after deduplication, got: %d", client.GetObjectCount(bucket))
 	}
+}
+
+func TestBackup_RestoreChecksArchiveStatus(t *testing.T) {
+	client := NewInMemoryS3Client()
+	backup := &s3Backup{
+		client:     client,
+		extensions: NewExtensions(),
+	}
+
+	bucket := "test-bucket"
+	tmpDir := t.TempDir()
+	sourceDir := filepath.Join(tmpDir, "source")
+	targetDir := filepath.Join(tmpDir, "restored")
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		t.Fatalf("Failed to create target directory: %v", err)
+	}
+
+	dir1 := filepath.Join(sourceDir, "2023 06 June 15 vacation")
+	dir2 := filepath.Join(sourceDir, "2024 01 January 01 newyear")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("Failed to create dir: %v", err)
+		}
+		createTempTestFile(t, d, "photo.jpg")
+	}
+
+	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 2, nil); err != nil {
+		t.Fatalf("BackupDirectories failed: %v", err)
+	}
+
+	key1 := "2023 06 June 15 vacation (1 images, 0 videos, 0 live videos).tar.gz"
+	key2 := "2024 01 January 01 newyear (1 images, 0 videos, 0 live videos).tar.gz"
+
+	// Mark both objects as archived (one GLACIER, one DEEP_ARCHIVE)
+	client.SetStorageClass(bucket, key1, types.ObjectStorageClassGlacier)
+	client.SetStorageClass(bucket, key2, types.ObjectStorageClassDeepArchive)
+
+	// 1. Both archived -> restore fails upfront without downloading anything
+	err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 2, nil)
+	if err == nil || !strings.Contains(err.Error(), "must be thawed") {
+		t.Fatalf("Expected archived error, got: %v", err)
+	}
+	if entries, _ := os.ReadDir(targetDir); len(entries) != 0 {
+		t.Errorf("Expected targetDir to remain empty before thaw, found %d entries", len(entries))
+	}
+
+	// 2. Mixed state: one thawing, one archived
+	client.SetRestoreHeader(bucket, key1, `ongoing-request="true"`)
+	err = backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 2, nil)
+	if err == nil || !strings.Contains(err.Error(), "must be thawed first") || !strings.Contains(err.Error(), "still thawing") {
+		t.Fatalf("Expected mixed archived/thawing error, got: %v", err)
+	}
+
+	// 3. Both thawing
+	client.SetRestoreHeader(bucket, key2, `ongoing-request="true"`)
+	err = backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 2, nil)
+	if err == nil || !strings.Contains(err.Error(), "still thawing") {
+		t.Fatalf("Expected still-thawing error, got: %v", err)
+	}
+
+	// 4. Thaw completed -> restore succeeds
+	client.CompleteThawAll(bucket)
+	if err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 2, nil); err != nil {
+		t.Fatalf("RestoreDirectories failed after thaw completed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "2023 06 June 15 vacation", "photo.jpg")); err != nil {
+		t.Error("Expected 2023 directory to be restored")
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "2024 01 January 01 newyear", "photo.jpg")); err != nil {
+		t.Error("Expected 2024 directory to be restored")
+	}
+}
+
+type faultInjectingS3Client struct {
+	*InMemoryS3Client
+	listErr   error
+	headErr   error
+	nilKeyObj bool
+}
+
+func (f *faultInjectingS3Client) ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	out, err := f.InMemoryS3Client.ListObjectsV2(ctx, params, optFns...)
+	if err != nil {
+		return nil, err
+	}
+	if f.nilKeyObj {
+		out.Contents = append(out.Contents, types.Object{Key: nil})
+	}
+	return out, nil
+}
+
+func (f *faultInjectingS3Client) HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	if f.headErr != nil {
+		return nil, f.headErr
+	}
+	return f.InMemoryS3Client.HeadObject(ctx, params, optFns...)
+}
+
+func TestBackup_RestoreArchiveCheckErrorPaths(t *testing.T) {
+	baseClient := NewInMemoryS3Client()
+	client := &faultInjectingS3Client{InMemoryS3Client: baseClient}
+	backup := &s3Backup{
+		client:     client,
+		extensions: NewExtensions(),
+	}
+
+	bucket := "test-bucket"
+	tmpDir := t.TempDir()
+	sourceDir := filepath.Join(tmpDir, "source")
+	targetDir := filepath.Join(tmpDir, "restored")
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		t.Fatalf("Failed to create target dir: %v", err)
+	}
+
+	dir1 := filepath.Join(sourceDir, "2023 06 June 15 vacation")
+	if err := os.MkdirAll(dir1, 0755); err != nil {
+		t.Fatalf("Failed to create dir1: %v", err)
+	}
+	createTempTestFile(t, dir1, "photo.jpg")
+
+	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+		t.Fatalf("BackupDirectories failed: %v", err)
+	}
+
+	key := "2023 06 June 15 vacation (1 images, 0 videos, 0 live videos).tar.gz"
+	client.SetStorageClass(bucket, key, types.ObjectStorageClassDeepArchive)
+
+	// No matching objects returns nil cleanly
+	if err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{FromYear: 2099}, 1, nil); err != nil {
+		t.Errorf("Expected nil when no objects match filter, got: %v", err)
+	}
+
+	// Nil key object returned by ListObjectsV2 is skipped cleanly
+	client.nilKeyObj = true
+	if err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{FromYear: 2099}, 1, nil); err != nil {
+		t.Errorf("Expected nil with skipped nil-key object, got: %v", err)
+	}
+	client.nilKeyObj = false
+
+	// ListObjectsV2 error propagates
+	client.listErr = fmt.Errorf("list access denied")
+	if err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 1, nil); err == nil {
+		t.Error("Expected error when ListObjectsV2 fails")
+	}
+	client.listErr = nil
+
+	// HeadObject error propagates from archive status check
+	client.headErr = fmt.Errorf("head access denied")
+	if err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 1, nil); err == nil {
+		t.Error("Expected error when HeadObject fails during archive check")
+	}
+	client.headErr = nil
 }
