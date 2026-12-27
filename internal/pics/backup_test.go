@@ -114,6 +114,37 @@ func TestRunWorkerPool_EmptyJobs(t *testing.T) {
 	}
 }
 
+func TestProgressReporter_MonotonicUnderConcurrency(t *testing.T) {
+	const total = 50
+	ch := make(chan ProgressEvent, total)
+	reporter := newProgressReporter(ch, "backing up", total)
+
+	var wg sync.WaitGroup
+	for i := range total {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			reporter.advance(fmt.Sprintf("dir-%02d", idx), "Backing up directory %d of %d")
+		}(i)
+	}
+	wg.Wait()
+	close(ch)
+
+	expected := 1
+	for ev := range ch {
+		if ev.Current != expected {
+			t.Fatalf("Expected Current=%d, got %d", expected, ev.Current)
+		}
+		if ev.Total != total || ev.Stage != "backing up" {
+			t.Fatalf("Unexpected event metadata: %+v", ev)
+		}
+		expected++
+	}
+	if expected != total+1 {
+		t.Fatalf("Expected %d events, got %d", total, expected-1)
+	}
+}
+
 func TestS3Backup_ExtractETag(t *testing.T) {
 	backup := &s3Backup{}
 
