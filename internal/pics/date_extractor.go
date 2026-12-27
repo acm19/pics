@@ -4,11 +4,45 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/acm19/pics/internal/logger"
 	"github.com/barasher/go-exiftool"
 )
+
+var (
+	exifTZLayouts = []string{
+		"2006:01:02 15:04:05.999999999Z07:00",
+		"2006:01:02 15:04:05.999999999-0700",
+	}
+	exifNaiveLayouts = []string{
+		"2006:01:02 15:04:05.999999999",
+	}
+)
+
+// parseExifDate parses EXIF/QuickTime date strings supporting timezone-qualified,
+// fractional-second, and naive timestamps. Naive timestamps are interpreted in
+// time.Local so chronological sorting aligns with file ModTime.
+func parseExifDate(val string) (time.Time, error) {
+	val = strings.TrimSpace(val)
+	if val == "" || strings.HasPrefix(val, "0000:00:00") {
+		return time.Time{}, fmt.Errorf("invalid or zero EXIF date: %q", val)
+	}
+
+	for _, layout := range exifTZLayouts {
+		if parsed, err := time.Parse(layout, val); err == nil {
+			return parsed, nil
+		}
+	}
+	for _, layout := range exifNaiveLayouts {
+		if parsed, err := time.ParseInLocation(layout, val, time.Local); err == nil {
+			return parsed, nil
+		}
+	}
+
+	return time.Time{}, fmt.Errorf("unsupported EXIF date format: %q", val)
+}
 
 // fileDateExtractor defines the interface for extracting file dates
 type fileDateExtractor interface {
@@ -66,17 +100,16 @@ func (e *exifDateExtractor) getFileDate(filePath string) (time.Time, error) {
 		return time.Time{}, fileInfo.Err
 	}
 
-	// Try date fields in order of preference: CreationDate first, then CreateDate
-	dateFields := []string{"CreationDate", "CreateDate"}
+	// Try date fields in order of preference: CreationDate, DateTimeOriginal, then CreateDate
+	dateFields := []string{"CreationDate", "DateTimeOriginal", "CreateDate"}
 	for _, field := range dateFields {
 		if val, err := fileInfo.GetString(field); err == nil {
 			logger.Debug("Using EXIF date field", "file", filepath.Base(filePath), "field", field, "date", val)
 
-			// Parse the EXIF date string (format: "2006:01:02 15:04:05")
-			parsedTime, err := time.Parse("2006:01:02 15:04:05", val)
+			parsedTime, err := parseExifDate(val)
 			if err != nil {
-				logger.Debug("Failed to parse EXIF date", "file", filePath, "date", val, "error", err)
-				return time.Time{}, err
+				logger.Debug("Failed to parse EXIF date, trying next field", "file", filePath, "field", field, "date", val, "error", err)
+				continue
 			}
 			return parsedTime, nil
 		}
@@ -98,6 +131,7 @@ type AggregatedFileDateExtractor struct {
 //
 //   - CreationDate: because modified iPhone videos keep the original date in
 //     this field.
+//   - DateTimeOriginal: holds the original capture date for photographs.
 //   - CreateDate: holds the date when the image/video was created.
 //   - ModTime: if nothing else works falls back to modification time.
 func NewFileDateExtractor(et *exiftool.Exiftool) *AggregatedFileDateExtractor {
