@@ -1,8 +1,13 @@
 package pics
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -771,5 +776,73 @@ func TestS3Backup_BackupWithProgressChannel(t *testing.T) {
 	if len(events) > 0 {
 		t.Logf("Sample event: Stage=%s, Current=%d, Total=%d, Message=%s, File=%s",
 			events[0].Stage, events[0].Current, events[0].Total, events[0].Message, events[0].File)
+	}
+}
+
+func TestCreateTarGzRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "shortcut")
+	if err := os.Symlink("missing.jpg", link); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	err := (&s3Backup{}).createTarGz(dir, filepath.Join(t.TempDir(), "backup.tar.gz"))
+	if err == nil || !strings.Contains(err.Error(), "shortcut") {
+		t.Fatalf("expected an error identifying the symlink, got %v", err)
+	}
+}
+
+// Allow the gzip header through but fail when the buffered archive is flushed.
+type headerOnlyWriter struct {
+	wroteHeader bool
+}
+
+func (w *headerOnlyWriter) Write(p []byte) (int, error) {
+	if w.wroteHeader {
+		return 0, io.ErrShortWrite
+	}
+	w.wroteHeader = true
+	return len(p), nil
+}
+
+func TestWriteTarGzReportsFlushError(t *testing.T) {
+	if err := writeTarGz(t.TempDir(), &headerOnlyWriter{}); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected flush error, got %v", err)
+	}
+}
+
+func TestWriteTarGzNestedFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "album")
+	nested := filepath.Join(dir, "day")
+	if err := os.MkdirAll(nested, 0755); err != nil {
+		t.Fatal(err)
+	}
+	createTempTestFile(t, nested, "pic.jpg")
+	var archive bytes.Buffer
+	if err := writeTarGz(dir, &archive); err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(&archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for _, want := range []string{"album", "album/day", "album/day/pic.jpg"} {
+		h, err := tr.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Name != want {
+			t.Fatalf("got archive path %q, want %q", h.Name, want)
+		}
+	}
+	if data, err := io.ReadAll(tr); err != nil || string(data) != "test" {
+		t.Fatalf("unexpected file contents %q, error %v", data, err)
+	}
+	if _, err := tr.Next(); err != io.EOF {
+		t.Fatalf("expected end of tar archive, got %v", err)
+	}
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		t.Fatal(err)
 	}
 }
