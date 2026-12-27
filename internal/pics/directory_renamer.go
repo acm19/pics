@@ -37,8 +37,17 @@ func NewDirectoryRenamer(et *exiftool.Exiftool) DirectoryRenamer {
 
 // RenameDirectory renames a date-based directory and all images inside it
 func (r *directoryRenamer) RenameDirectory(directory, newName string) error {
-	// Clean the path to remove trailing slashes and normalize
+	// Clean the path to remove trailing slashes and normalise
 	directory = filepath.Clean(directory)
+
+	// Validate and normalise newName before touching any files
+	if strings.ContainsAny(newName, "/\\\x00") {
+		return fmt.Errorf("invalid directory name %q: must not contain path separators or NUL bytes", newName)
+	}
+	normalisedName := strings.Join(strings.Fields(newName), " ")
+	if normalisedName == "." || normalisedName == ".." {
+		return fmt.Errorf("invalid directory name %q", newName)
+	}
 
 	// Check if directory exists
 	info, err := os.Stat(directory)
@@ -74,11 +83,11 @@ func (r *directoryRenamer) RenameDirectory(directory, newName string) error {
 		return fmt.Errorf("invalid month in directory name: %s", parts[1])
 	}
 
-	// Build new directory name: date + new name
+	// Build new directory name: date + normalised new name
 	dateParts := parts[:4]
 	newDirName := strings.Join(dateParts, " ")
-	if newName != "" {
-		newDirName = newDirName + " " + newName
+	if normalisedName != "" {
+		newDirName = newDirName + " " + normalisedName
 	}
 
 	// Build full path for new directory
@@ -94,6 +103,8 @@ func (r *directoryRenamer) RenameDirectory(directory, newName string) error {
 		// Check if target directory already exists
 		if _, err := os.Stat(newDirPath); err == nil {
 			return fmt.Errorf("target directory already exists: %s", newDirPath)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to check target directory: %w", err)
 		}
 
 		logger.Info("Renaming directory", "from", absDir, "to", newDirPath)
@@ -124,7 +135,13 @@ func (r *directoryRenamer) RenameDirectory(directory, newName string) error {
 func (r *directoryRenamer) renameVideos(absDir, newBaseName string) error {
 	videosDir := filepath.Join(absDir, videosDirName)
 	info, err := os.Stat(videosDir)
-	if err != nil || !info.IsDir() {
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat %s directory: %w", videosDirName, err)
+	}
+	if !info.IsDir() {
 		return nil
 	}
 

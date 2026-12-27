@@ -472,6 +472,102 @@ func TestDirectoryRenamer_RenameDirectory_OrphanedLiveVideoCollisionReturnsError
 	})
 }
 
+func TestDirectoryRenamer_RenameDirectory_NormalisesWhitespace(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+	createTestImage(t, testDir, "img1.jpg")
+
+	renamer := NewDirectoryRenamer(createTestExiftool(t))
+	if err := renamer.RenameDirectory(testDir, "  summer \t  trip  "); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	newDir := filepath.Join(tmpDir, "2023 06 June 15 summer trip")
+	assertDirExists(t, newDir)
+	assertFilesExist(t, newDir, []string{"2023_06_June_15_summer_trip_00001.jpg"})
+
+	// Whitespace-only name removes suffix cleanly
+	if err := renamer.RenameDirectory(newDir, "   \t "); err != nil {
+		t.Fatalf("Expected no error for whitespace-only name, got: %v", err)
+	}
+	strippedDir := filepath.Join(tmpDir, "2023 06 June 15")
+	assertDirExists(t, strippedDir)
+	assertFilesExist(t, strippedDir, []string{"2023_06_June_15_00001.jpg"})
+}
+
+func TestDirectoryRenamer_RenameDirectory_RejectsInvalidNewNamesBeforeMutation(t *testing.T) {
+	invalidNames := []string{
+		"a/b",
+		`a\b`,
+		"bad\x00name",
+		".",
+		"..",
+		"   .   ",
+		"  ..  ",
+		"/escape",
+	}
+
+	renamer := NewDirectoryRenamer(createTestExiftool(t))
+	for _, badName := range invalidNames {
+		tmpDir := t.TempDir()
+		testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+		origImg := createTestImage(t, testDir, "original.jpg")
+
+		if err := renamer.RenameDirectory(testDir, badName); err == nil {
+			t.Errorf("Expected error for invalid newName %q, got nil", badName)
+		}
+
+		// Original directory and image must remain completely untouched
+		assertDirExists(t, testDir)
+		assertFileExists(t, origImg)
+	}
+}
+
+func TestDirectoryRenamer_RenameDirectory_TargetStatError(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+	origImg := createTestImage(t, testDir, "original.jpg")
+
+	loopTarget := filepath.Join(tmpDir, "2023 06 June 15 holiday")
+	if err := os.Symlink(loopTarget, loopTarget); err != nil {
+		t.Fatalf("Failed to create symlink loop: %v", err)
+	}
+
+	renamer := NewDirectoryRenamer(createTestExiftool(t))
+	if err := renamer.RenameDirectory(testDir, "holiday"); err == nil {
+		t.Fatal("Expected error when target path stat fails with ELOOP")
+	}
+
+	assertDirExists(t, testDir)
+	assertFileExists(t, origImg)
+}
+
+func TestDirectoryRenamer_RenameVideos_PropagatesStatError(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
+	createTestImage(t, testDir, "img1.jpg")
+
+	// Symlink loop at videos/ causes os.Stat to return ELOOP (not IsNotExist)
+	loopVideos := filepath.Join(testDir, "videos")
+	if err := os.Symlink(loopVideos, loopVideos); err != nil {
+		t.Fatalf("Failed to create videos symlink loop: %v", err)
+	}
+
+	renamer := NewDirectoryRenamer(createTestExiftool(t))
+	if err := renamer.RenameDirectory(testDir, "trip"); err == nil {
+		t.Fatal("Expected error when videos stat fails with non-IsNotExist error")
+	}
+
+	// Regular file named "videos" (not a directory) should still be ignored cleanly
+	tmpDir2 := t.TempDir()
+	testDir2 := createTestDirectory(t, tmpDir2, "2023 06 June 15")
+	createTestImage(t, testDir2, "videos")
+	if err := renamer.RenameDirectory(testDir2, "trip"); err != nil {
+		t.Fatalf("Expected no error when videos path is a regular file, got: %v", err)
+	}
+	assertDirExists(t, filepath.Join(tmpDir2, "2023 06 June 15 trip"))
+}
+
 func TestDirectoryRenamer_RenameDirectory_CrashRecoveryWithMetadata(t *testing.T) {
 	tmpDir := t.TempDir()
 	testDir := createTestDirectory(t, tmpDir, "2023 06 June 15")
