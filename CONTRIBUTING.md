@@ -1,5 +1,36 @@
 # Contributing to Pics
 
+Thank you for your interest in contributing to Pics! Please review the collaboration guidelines below before opening a pull request.
+
+## Collaboration Guidelines
+
+### Licence & Contribution Agreement
+
+Pics is licensed under the **GNU General Public License v3.0 (GPL-3.0)** (see [LICENSE](LICENSE)).
+
+- **By submitting a pull request or other contribution to this repository, you confirm that you have the right to submit the work and agree that your contribution is licensed under the project's GPL-3.0 licence.**
+- External contributors must also tick the **Licence acknowledgement** checkbox in the pull request template before a pull request can be merged.
+
+### Spelling Convention
+
+**Use British English spelling exclusively** across all code, identifiers, comments, log messages, error strings, test descriptions, commit messages, and documentation (see [AGENTS.md](AGENTS.md)).
+
+- Use `organise`, `initialise`, `analyse`, `optimise`, `normalise`, `colour`, `behaviour`, `centre`, `artefact`, and `licence` (noun) / `license` (verb).
+
+### Commit Message Format
+
+Commits should follow [Linus Torvalds's commit message guidelines](https://github.com/torvalds/subsurface-for-dirk/blob/master/CONTRIBUTING.md#commit-messages):
+
+- Imperative subject line of at most **50 characters**, with **no trailing full stop**.
+- A blank line separating the subject from the body.
+- Body written in **prose paragraphs** (avoid bullet lists) wrapped at **72 characters**, explaining *why* the change is needed.
+
+### Pull Requests & AI Assistance
+
+- Keep pull requests **small, focused, and atomic** so each change can be reviewed cleanly. For larger features, split the work into stacked pull requests.
+- Format Go code with `gofmt`, run `go vet ./...` across affected modules, and ensure `make test` passes with tests covering new or changed behaviour.
+- If AI tools assisted with your pull request, disclose this in the PR description and make sure you have personally reviewed, understood, and tested every change.
+
 ## Development Setup
 
 ### Prerequisites
@@ -114,8 +145,9 @@ The Makefile uses `go run` to execute Wails, so no global installation is needed
 ### Code Style
 
 - Use `gofmt` for Go code formatting
-- Run tests before submitting PRs
-- Keep commits focused and atomic
+- Follow British English spelling (see [AGENTS.md](AGENTS.md))
+- Run `make test` and `go vet ./...` before submitting PRs
+- Keep commits focused, atomic, and formatted per the Commit Message Format above
 
 ### Makefile Targets
 
@@ -126,7 +158,7 @@ The Makefile uses `go run` to execute Wails, so no global installation is needed
 - `make dev-ui` - Run UI in development mode
 - `make test` - Run all tests
 - `make tidy` - Tidy all Go modules
-- `make clean` - Remove build artifacts
+- `make clean` - Remove build artefacts
 - `make download-binaries` - Download external binaries for UI embedding
 
 ### Release Process
