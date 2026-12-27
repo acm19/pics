@@ -18,4 +18,3 @@ apps/ui/frontend/src/lib/wailsjs/
 
 # Agent guidelines
 .claude/
-AGENTS.md

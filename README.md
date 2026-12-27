@@ -3,6 +3,7 @@
 [![Tests](https://github.com/acm19/pics/actions/workflows/test.yml/badge.svg)](https://github.com/acm19/pics/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/acm19/pics)](https://github.com/acm19/pics/releases)
 [![codecov](https://codecov.io/github/acm19/pics/graph/badge.svg?token=NGC1P4AZLU)](https://codecov.io/github/acm19/pics)
+[![Licence: GPL v3](https://img.shields.io/badge/Licence-GPLv3-blue.svg)](LICENSE)
 
 A Go application for organising and compressing photos and videos. Replicates the functionality of the original `parse-pics.sh` bash script with improved error handling and structured logging.
 
@@ -362,11 +363,21 @@ By default, compression is enabled with quality 50.
 make test
 ```
 
-### Clean Build Artifacts
+### Clean Build Artefacts
 
 ```bash
 make clean
 ```
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request for guidelines on licensing, British English spelling, commit formatting, and testing. By submitting a contribution, you agree that your work is licensed under the GNU General Public License v3.0.
+
+## Licence
+
+Pics is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) for the full text.
+
+Desktop UI release packages bundle third-party command-line tools (`jpegoptim`, licensed under GPL-3.0+, and `ExifTool`, dual-licensed under the Artistic License 1.0 / GPL-1.0+) invoked as external subprocesses.
 
 ## Original Script
 

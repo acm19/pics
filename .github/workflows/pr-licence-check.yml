@@ -1,0 +1,55 @@
+name: PR Licence Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+jobs:
+  strip-owner-licence-checkbox:
+    name: Strip Licence Checkbox for Maintainer
+    if: >-
+      github.event.action == 'opened' &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove external licence checkbox block
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.pull_request.body || '';
+            const pattern = /\r?\n?<!-- licence-ack:start -->[\s\S]*?<!-- licence-ack:end -->\r?\n?/g;
+            if (!pattern.test(body)) {
+              return;
+            }
+            const updated = body.replace(pattern, '\n').trimEnd();
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number,
+              body: updated,
+            });
+
+  verify-licence-acknowledgement:
+    name: Verify Licence Acknowledgement
+    if: >-
+      github.event.pull_request.user.login != github.repository_owner &&
+      github.event.pull_request.user.login != 'renovate[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check GPL-3.0 licence acknowledgement checkbox
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.pull_request.body || '';
+            const checked = /^\s*-\s*\[[xX]\]\s*\*\*Licence acknowledgement:\*\*/m.test(body);
+            if (!checked) {
+              core.setFailed(
+                'Please acknowledge the GPL-3.0 licence by ticking the "Licence acknowledgement" checkbox in the pull request description (see CONTRIBUTING.md).'
+              );
+            }
