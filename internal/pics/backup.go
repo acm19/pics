@@ -85,15 +85,41 @@ func createTempDir(pattern string) (string, func(), error) {
 	return tmpDir, cleanup, nil
 }
 
-// emitProgress sends a progress event without blocking if the channel is full or nil.
-func emitProgress(progressChan chan<- ProgressEvent, event ProgressEvent) {
-	if progressChan == nil {
+// progressReporter emits monotonically increasing progress events safely across concurrent workers.
+type progressReporter struct {
+	mu      sync.Mutex
+	current int
+	total   int
+	stage   string
+	ch      chan<- ProgressEvent
+}
+
+func newProgressReporter(ch chan<- ProgressEvent, stage string, total int) *progressReporter {
+	return &progressReporter{
+		ch:    ch,
+		stage: stage,
+		total: total,
+	}
+}
+
+func (p *progressReporter) advance(file, messageFormat string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.current++
+	if p.ch == nil {
 		return
 	}
 	select {
-	case progressChan <- event:
+	case p.ch <- ProgressEvent{
+		Stage:   p.stage,
+		Current: p.current,
+		Total:   p.total,
+		Message: fmt.Sprintf(messageFormat, p.current, p.total),
+		File:    file,
+	}:
 	default:
-		logger.Debug("Progress event dropped (channel full)", "stage", event.Stage)
+		logger.Debug("Progress event dropped (channel full)", "stage", p.stage)
 	}
 }
 
@@ -169,21 +195,12 @@ func (b *s3Backup) BackupDirectories(ctx context.Context, sourceDir, bucket stri
 	logger.Info("Starting S3 backup", "directories", len(directories), "bucket", bucket, "concurrency", maxConcurrent)
 
 	// Track progress
-	var processedCount atomic.Int64
-	totalDirs := len(directories)
+	progress := newProgressReporter(progressChan, "backing up", len(directories))
 
 	// Run worker pool
 	err = runWorkerPool(directories, maxConcurrent, func(dirName string) error {
 		logger.Debug("Processing directory", "directory", dirName)
-
-		current := int(processedCount.Add(1))
-		emitProgress(progressChan, ProgressEvent{
-			Stage:   "backing up",
-			Current: current,
-			Total:   totalDirs,
-			Message: fmt.Sprintf("Backing up directory %d of %d", current, totalDirs),
-			File:    dirName,
-		})
+		progress.advance(dirName, "Backing up directory %d of %d")
 
 		if err := b.backupDirectory(ctx, sourceDir, dirName, bucket); err != nil {
 			logger.Error("Failed to backup directory", "directory", dirName, "error", err)
@@ -616,22 +633,14 @@ func (b *s3Backup) ThawDirectories(ctx context.Context, bucket string, opts Thaw
 
 	logger.Info("Starting Glacier thaw", "objects", len(objectsToThaw), "bucket", bucket, "tier", tier, "restore_days", restoreDays, "concurrency", maxConcurrent)
 
-	var processedCount atomic.Int64
+	progress := newProgressReporter(progressChan, "thawing", len(objectsToThaw))
 	var requestedCount atomic.Int64
 	var inProgressCount atomic.Int64
 	var alreadyReadyCount atomic.Int64
-	totalObjects := len(objectsToThaw)
 
 	err = runWorkerPool(objectsToThaw, maxConcurrent, func(obj types.Object) error {
 		key := *obj.Key
-		current := int(processedCount.Add(1))
-		emitProgress(progressChan, ProgressEvent{
-			Stage:   "thawing",
-			Current: current,
-			Total:   totalObjects,
-			Message: fmt.Sprintf("Checking thaw status %d of %d", current, totalObjects),
-			File:    key,
-		})
+		progress.advance(key, "Checking thaw status %d of %d")
 
 		state, err := b.getArchiveStatus(ctx, bucket, obj)
 		if err != nil {
@@ -734,21 +743,12 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 	logger.Info("Starting restore", "objects", len(objectsToRestore), "target", targetDir, "concurrency", maxConcurrent)
 
 	// Track progress
-	var processedCount atomic.Int64
-	totalObjects := len(objectsToRestore)
+	progress := newProgressReporter(progressChan, "restoring", len(objectsToRestore))
 
 	// Run worker pool
 	err = runWorkerPool(objectsToRestore, maxConcurrent, func(obj types.Object) error {
 		logger.Debug("Processing object", "key", *obj.Key)
-
-		current := int(processedCount.Add(1))
-		emitProgress(progressChan, ProgressEvent{
-			Stage:   "restoring",
-			Current: current,
-			Total:   totalObjects,
-			Message: fmt.Sprintf("Restoring directory %d of %d", current, totalObjects),
-			File:    *obj.Key,
-		})
+		progress.advance(*obj.Key, "Restoring directory %d of %d")
 
 		if err := b.restoreObject(ctx, bucket, targetDir, *obj.Key); err != nil {
 			logger.Error("Failed to restore object", "key", *obj.Key, "error", err)
