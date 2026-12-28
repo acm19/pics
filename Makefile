@@ -1,11 +1,16 @@
+.DELETE_ON_ERROR:
+
 BINARY_NAME_CLI=pics
 BINARY_NAME_UI=pics-ui
 
 # Tool versions
-GORELEASER_VERSION=v2.4.8
-WAILS_VERSION=v2.11.0
-EXIFTOOL_VERSION=13.45
+GORELEASER_VERSION=v2.8.2
+WAILS_VERSION=v2.17.1
+EXIFTOOL_VERSION=13.71
 JPEGOPTIM_VERSION=1.5.6
+# Windows jpegoptim builds from XhmikosR/jpegoptim-windows use toolchain-specific asset names
+JPEGOPTIM_WINDOWS_VERSION=1.5.6-rel1
+JPEGOPTIM_WINDOWS_ASSET=jpegoptim-1.5.6-rel1-win64-msvc-2022-mozjpeg331-static-ltcg.zip
 
 # Tool commands
 GORELEASER := go run github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
@@ -30,7 +35,7 @@ help:
 	echo "  make run ARGS=\"...\"   - Run CLI with arguments (e.g., make run ARGS=\"parse /src /dst\")"
 	echo "  make test             - Run all tests"
 	echo "  make tidy             - Tidy all go modules"
-	echo "  make clean            - Clean all build artifacts and temporary files"
+	echo "  make clean            - Clean all build artefacts and temporary files"
 	echo ""
 	echo "Release:"
 	echo "  make release-snapshot - Create release snapshot"
@@ -55,7 +60,7 @@ build: build-cli
 .PHONY: clean
 .SILENT: clean
 clean:
-	echo "Cleaning build artifacts..."
+	echo "Cleaning build artefacts..."
 	rm -f $(BINARY_NAME_CLI)
 	rm -f $(BINARY_NAME_UI)
 	rm -rf apps/ui/build/bin
@@ -64,8 +69,8 @@ clean:
 	rm -rf apps/ui/build/resources
 	echo "Cleaning runtime extracted binaries..."
 	rm -rf /tmp/pics-ui-tools
-	echo "Cleaning temporary directories..."
-	rm -rf /tmp/pics-*
+	echo "Cleaning temporary download directories..."
+	rm -rf /tmp/pics-exiftool-* /tmp/pics-jpegoptim-*
 	echo "✓ Clean complete"
 
 .PHONY: build-cli
@@ -132,85 +137,93 @@ tidy:
 
 # Windows binaries
 apps/ui/build/resources/windows/exiftool.exe:
-	@echo "Downloading exiftool for Windows..."
+	@echo "Downloading exiftool $(EXIFTOOL_VERSION) for Windows..."
 	@mkdir -p apps/ui/build/resources/windows
-	@TMPDIR=$$(mktemp -d /tmp/pics-exiftool-windows.XXXXXX) && \
-		cd $$TMPDIR && \
-		LATEST_VER=$$(curl -sL "https://exiftool.org/" | grep -oE 'exiftool-[0-9.]+_64\.zip' | head -1 | sed 's/exiftool-\(.*\)_64\.zip/\1/') && \
-		echo "Detected latest version: $$LATEST_VER" && \
-		curl -L -A "Mozilla/5.0" -o exiftool.zip "https://exiftool.org/exiftool-$${LATEST_VER}_64.zip" && \
-		unzip -q exiftool.zip && \
-		chmod -R u+w . && \
-		cp exiftool-$${LATEST_VER}_64/exiftool*.exe $(CURDIR)/apps/ui/build/resources/windows/exiftool.exe && \
-		cd /tmp && rm -rf $$TMPDIR
+	@set -eu; \
+		TMPDIR="$$(mktemp -d /tmp/pics-exiftool-windows.XXXXXX)"; \
+		trap 'cd "$(CURDIR)" && rm -rf "$$TMPDIR"' EXIT; \
+		cd "$$TMPDIR"; \
+		curl -fsSL -o exiftool.zip "https://sourceforge.net/projects/exiftool/files/exiftool-$(EXIFTOOL_VERSION)_64.zip/download"; \
+		unzip -q exiftool.zip; \
+		chmod -R u+w .; \
+		rm -rf "$(CURDIR)/apps/ui/build/resources/windows/exiftool_files"; \
+		cp -r "exiftool-$(EXIFTOOL_VERSION)_64/exiftool_files" "$(CURDIR)/apps/ui/build/resources/windows/exiftool_files"; \
+		cp "exiftool-$(EXIFTOOL_VERSION)_64"/exiftool*.exe "$(CURDIR)/apps/ui/build/resources/windows/exiftool.exe"
 	@echo "✓ exiftool.exe downloaded"
 
 apps/ui/build/resources/windows/jpegoptim.exe:
 	@echo "Downloading jpegoptim for Windows..."
 	@mkdir -p apps/ui/build/resources/windows
-	@TMPDIR=$$(mktemp -d /tmp/pics-jpegoptim-windows.XXXXXX) && \
-		cd $$TMPDIR && \
-		curl -L -o jpegoptim.zip "https://github.com/XhmikosR/jpegoptim-windows/releases/download/$(JPEGOPTIM_VERSION)-rel1/jpegoptim-$(JPEGOPTIM_VERSION)-rel1-win64-msvc-2022-mozjpeg331-static-ltcg.zip" && \
-		unzip -q jpegoptim.zip && \
-		chmod -R u+w . && \
-		cp jpegoptim-*/jpegoptim.exe $(CURDIR)/apps/ui/build/resources/windows/jpegoptim.exe && \
-		cd /tmp && rm -rf $$TMPDIR
+	@set -eu; \
+		TMPDIR="$$(mktemp -d /tmp/pics-jpegoptim-windows.XXXXXX)"; \
+		trap 'cd "$(CURDIR)" && rm -rf "$$TMPDIR"' EXIT; \
+		cd "$$TMPDIR"; \
+		curl -fsSL -o jpegoptim.zip "https://github.com/XhmikosR/jpegoptim-windows/releases/download/$(JPEGOPTIM_WINDOWS_VERSION)/$(JPEGOPTIM_WINDOWS_ASSET)"; \
+		unzip -q jpegoptim.zip; \
+		chmod -R u+w .; \
+		cp jpegoptim-*/jpegoptim.exe "$(CURDIR)/apps/ui/build/resources/windows/jpegoptim.exe"
 	@echo "✓ jpegoptim.exe downloaded"
 
 # macOS binaries
 apps/ui/build/resources/darwin/exiftool:
 	@echo "Downloading exiftool for macOS..."
 	@mkdir -p apps/ui/build/resources/darwin
-	@TMPDIR=$$(mktemp -d /tmp/pics-exiftool-darwin.XXXXXX) && \
-		cd $$TMPDIR && \
-		curl -L -o exiftool.tar.gz "https://github.com/exiftool/exiftool/archive/refs/tags/$(EXIFTOOL_VERSION).tar.gz" && \
-		tar -xzf exiftool.tar.gz && \
-		chmod -R u+w . && \
-		cp -r exiftool-$(EXIFTOOL_VERSION)/lib $(CURDIR)/apps/ui/build/resources/darwin/ && \
-		cp exiftool-$(EXIFTOOL_VERSION)/exiftool $(CURDIR)/apps/ui/build/resources/darwin/exiftool && \
-		chmod +x $(CURDIR)/apps/ui/build/resources/darwin/exiftool && \
-		cd /tmp && rm -rf $$TMPDIR
+	@set -eu; \
+		TMPDIR="$$(mktemp -d /tmp/pics-exiftool-darwin.XXXXXX)"; \
+		trap 'cd "$(CURDIR)" && rm -rf "$$TMPDIR"' EXIT; \
+		cd "$$TMPDIR"; \
+		curl -fsSL -o exiftool.tar.gz "https://github.com/exiftool/exiftool/archive/refs/tags/$(EXIFTOOL_VERSION).tar.gz"; \
+		tar -xzf exiftool.tar.gz; \
+		chmod -R u+w .; \
+		rm -rf "$(CURDIR)/apps/ui/build/resources/darwin/lib"; \
+		cp -r "exiftool-$(EXIFTOOL_VERSION)/lib" "$(CURDIR)/apps/ui/build/resources/darwin/"; \
+		cp "exiftool-$(EXIFTOOL_VERSION)/exiftool" "$(CURDIR)/apps/ui/build/resources/darwin/exiftool"; \
+		chmod +x "$(CURDIR)/apps/ui/build/resources/darwin/exiftool"
 	@echo "✓ exiftool downloaded"
 
 apps/ui/build/resources/darwin/jpegoptim:
 	@echo "Downloading jpegoptim for macOS..."
 	@mkdir -p apps/ui/build/resources/darwin
-	@TMPDIR=$$(mktemp -d /tmp/pics-jpegoptim-darwin.XXXXXX) && \
-		cd $$TMPDIR && \
-		curl -L -o jpegoptim.zip "https://github.com/tjko/jpegoptim/releases/download/v$(JPEGOPTIM_VERSION)/jpegoptim-$(JPEGOPTIM_VERSION)-x64-osx.zip" && \
-		unzip -q jpegoptim.zip && \
-		chmod -R u+w . && \
-		cp jpegoptim $(CURDIR)/apps/ui/build/resources/darwin/jpegoptim && \
-		chmod +x $(CURDIR)/apps/ui/build/resources/darwin/jpegoptim && \
-		cd /tmp && rm -rf $$TMPDIR
+	@set -eu; \
+		TMPDIR="$$(mktemp -d /tmp/pics-jpegoptim-darwin.XXXXXX)"; \
+		trap 'cd "$(CURDIR)" && rm -rf "$$TMPDIR"' EXIT; \
+		cd "$$TMPDIR"; \
+		curl -fsSL -o jpegoptim.zip "https://github.com/tjko/jpegoptim/releases/download/v$(JPEGOPTIM_VERSION)/jpegoptim-$(JPEGOPTIM_VERSION)-x64-osx.zip"; \
+		unzip -q jpegoptim.zip; \
+		chmod -R u+w .; \
+		cp jpegoptim "$(CURDIR)/apps/ui/build/resources/darwin/jpegoptim"; \
+		chmod +x "$(CURDIR)/apps/ui/build/resources/darwin/jpegoptim"
 	@echo "✓ jpegoptim downloaded"
 
 # Linux binaries
 apps/ui/build/resources/linux/exiftool:
 	@echo "Downloading exiftool for Linux..."
 	@mkdir -p apps/ui/build/resources/linux
-	@TMPDIR=$$(mktemp -d /tmp/pics-exiftool-linux.XXXXXX) && \
-		cd $$TMPDIR && \
-		curl -L -o exiftool.tar.gz "https://github.com/exiftool/exiftool/archive/refs/tags/$(EXIFTOOL_VERSION).tar.gz" && \
-		tar -xzf exiftool.tar.gz && \
-		chmod -R u+w . && \
-		cp -r exiftool-$(EXIFTOOL_VERSION)/lib $(CURDIR)/apps/ui/build/resources/linux/ && \
-		cp exiftool-$(EXIFTOOL_VERSION)/exiftool $(CURDIR)/apps/ui/build/resources/linux/exiftool && \
-		chmod +x $(CURDIR)/apps/ui/build/resources/linux/exiftool && \
-		cd /tmp && rm -rf $$TMPDIR
+	@set -eu; \
+		TMPDIR="$$(mktemp -d /tmp/pics-exiftool-linux.XXXXXX)"; \
+		trap 'cd "$(CURDIR)" && rm -rf "$$TMPDIR"' EXIT; \
+		cd "$$TMPDIR"; \
+		curl -fsSL -o exiftool.tar.gz "https://github.com/exiftool/exiftool/archive/refs/tags/$(EXIFTOOL_VERSION).tar.gz"; \
+		tar -xzf exiftool.tar.gz; \
+		chmod -R u+w .; \
+		rm -rf "$(CURDIR)/apps/ui/build/resources/linux/lib"; \
+		cp -r "exiftool-$(EXIFTOOL_VERSION)/lib" "$(CURDIR)/apps/ui/build/resources/linux/"; \
+		cp "exiftool-$(EXIFTOOL_VERSION)/exiftool" "$(CURDIR)/apps/ui/build/resources/linux/exiftool"; \
+		chmod +x "$(CURDIR)/apps/ui/build/resources/linux/exiftool"
 	@echo "✓ exiftool downloaded"
 
 apps/ui/build/resources/linux/jpegoptim:
 	@echo "Downloading jpegoptim for Linux..."
 	@mkdir -p apps/ui/build/resources/linux
-	@TMPDIR=$$(mktemp -d /tmp/pics-jpegoptim-linux.XXXXXX) && \
-		cd $$TMPDIR && \
-		curl -L -o jpegoptim.zip "https://github.com/tjko/jpegoptim/releases/download/v$(JPEGOPTIM_VERSION)/jpegoptim-$(JPEGOPTIM_VERSION)-x64-linux.zip" && \
-		unzip -q jpegoptim.zip && \
-		chmod -R u+w . && \
-		cp jpegoptim $(CURDIR)/apps/ui/build/resources/linux/jpegoptim && \
-		chmod +x $(CURDIR)/apps/ui/build/resources/linux/jpegoptim && \
-		cd /tmp && rm -rf $$TMPDIR
+	@set -eu; \
+		TMPDIR="$$(mktemp -d /tmp/pics-jpegoptim-linux.XXXXXX)"; \
+		trap 'cd "$(CURDIR)" && rm -rf "$$TMPDIR"' EXIT; \
+		cd "$$TMPDIR"; \
+		curl -fsSL -o jpegoptim.zip "https://github.com/tjko/jpegoptim/releases/download/v$(JPEGOPTIM_VERSION)/jpegoptim-$(JPEGOPTIM_VERSION)-x64-linux.zip"; \
+		unzip -q jpegoptim.zip; \
+		chmod -R u+w .; \
+		cp jpegoptim "$(CURDIR)/apps/ui/build/resources/linux/jpegoptim"; \
+		chmod +x "$(CURDIR)/apps/ui/build/resources/linux/jpegoptim"
 	@echo "✓ jpegoptim downloaded"
 
 # Convenience target to download all binaries

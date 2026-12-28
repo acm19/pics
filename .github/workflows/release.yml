@@ -23,7 +23,7 @@ jobs:
           go-version: '1.27'
 
       - name: Install test dependencies
-        run: sudo apt-get update && sudo apt-get install -y libimage-exiftool-perl
+        run: sudo apt-get update && sudo apt-get install -y libimage-exiftool-perl jpegoptim
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
@@ -55,7 +55,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
 
       - name: Install Wails
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 
       - name: Download platform binaries
         run: |
@@ -69,20 +69,28 @@ jobs:
       - name: Create frontend dist placeholder
         run: mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
 
+      - name: Run UI tests
+        working-directory: apps/ui
+        run: go test -tags webkit2_41 -v ./...
+
       - name: Build UI
         working-directory: apps/ui
-        run: wails build -tags webkit2_41 -platform linux/amd64
+        run: wails build -tags webkit2_41 -platform linux/amd64 -ldflags "-X main.version=${GITHUB_REF_NAME#v}"
 
       - name: Package artefact
         run: |
           cd apps/ui/build/bin
           tar -czvf pics-ui_Linux_x86_64.tar.gz pics-ui
-          mv pics-ui_Linux_x86_64.tar.gz ${{ github.workspace }}/
+          mv pics-ui_Linux_x86_64.tar.gz "${{ github.workspace }}/"
+          cd "${{ github.workspace }}"
+          sha256sum pics-ui_Linux_x86_64.tar.gz > pics-ui_Linux_x86_64.tar.gz.sha256
 
       - name: Upload to release
         uses: softprops/action-gh-release@v3
         with:
-          files: pics-ui_Linux_x86_64.tar.gz
+          files: |
+            pics-ui_Linux_x86_64.tar.gz
+            pics-ui_Linux_x86_64.tar.gz.sha256
 
   build-ui-windows:
     needs: goreleaser
@@ -102,7 +110,7 @@ jobs:
           node-version: '26'
 
       - name: Install Wails
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 
       - name: Install make
         run: choco install make -y
@@ -118,20 +126,32 @@ jobs:
         run: npm ci
 
       - name: Create frontend dist placeholder
+        shell: bash
         run: mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
 
-      - name: Build UI
+      - name: Run UI tests
         working-directory: apps/ui
-        run: wails build -platform windows/amd64
+        run: go test -v ./...
+
+      - name: Build UI
+        shell: bash
+        working-directory: apps/ui
+        run: wails build -platform windows/amd64 -ldflags "-X main.version=${GITHUB_REF_NAME#v}"
 
       - name: Package artefact
         shell: pwsh
         run: Compress-Archive -Path "apps/ui/build/bin/pics-ui.exe" -DestinationPath "pics-ui_Windows_x86_64.zip"
 
+      - name: Generate SHA-256 checksum
+        shell: bash
+        run: sha256sum pics-ui_Windows_x86_64.zip > pics-ui_Windows_x86_64.zip.sha256
+
       - name: Upload to release
         uses: softprops/action-gh-release@v3
         with:
-          files: pics-ui_Windows_x86_64.zip
+          files: |
+            pics-ui_Windows_x86_64.zip
+            pics-ui_Windows_x86_64.zip.sha256
 
   build-ui-macos:
     needs: goreleaser
@@ -151,7 +171,7 @@ jobs:
           node-version: '26'
 
       - name: Install Wails
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 
       - name: Download platform binaries
         run: |
@@ -165,17 +185,25 @@ jobs:
       - name: Create frontend dist placeholder
         run: mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
 
+      - name: Run UI tests
+        working-directory: apps/ui
+        run: go test -v ./...
+
       - name: Build UI (Universal)
         working-directory: apps/ui
-        run: wails build -platform darwin/universal
+        run: wails build -platform darwin/universal -ldflags "-X main.version=${GITHUB_REF_NAME#v}"
 
       - name: Package artefact
         run: |
           cd apps/ui/build/bin
           zip -r pics-ui_macOS_universal.zip pics-ui.app
-          mv pics-ui_macOS_universal.zip ${{ github.workspace }}/
+          mv pics-ui_macOS_universal.zip "${{ github.workspace }}/"
+          cd "${{ github.workspace }}"
+          shasum -a 256 pics-ui_macOS_universal.zip > pics-ui_macOS_universal.zip.sha256
 
       - name: Upload to release
         uses: softprops/action-gh-release@v3
         with:
-          files: pics-ui_macOS_universal.zip
+          files: |
+            pics-ui_macOS_universal.zip
+            pics-ui_macOS_universal.zip.sha256

@@ -2,10 +2,6 @@ version: 2
 
 before:
   hooks:
-    # Tidy all modules
-    - go mod tidy
-    - go mod tidy -C apps/cli
-    - go mod tidy -C apps/ui
     # Test modules (UI tests skipped - requires frontend build, tested in UI jobs)
     - go test ./...
     - go test -C apps/cli ./...
@@ -36,6 +32,9 @@ archives:
       {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
       {{- if .Arm }}v{{ .Arm }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: ['zip']
     files:
       - README.md
       - LICENSE*
