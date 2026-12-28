@@ -55,6 +55,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
 
       - name: Install Wails
+        # renovate: datasource=go depName=github.com/wailsapp/wails/v2
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 
       - name: Download platform binaries
@@ -110,6 +111,7 @@ jobs:
           node-version: '26'
 
       - name: Install Wails
+        # renovate: datasource=go depName=github.com/wailsapp/wails/v2
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 
       - name: Install make
@@ -171,6 +173,7 @@ jobs:
           node-version: '26'
 
       - name: Install Wails
+        # renovate: datasource=go depName=github.com/wailsapp/wails/v2
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 
       - name: Download platform binaries
