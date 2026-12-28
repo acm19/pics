@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,7 +10,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// NewUninstallCmd creates the uninstall-autocomplete command
+// NewUninstallCmd creates the uninstall-autocomplete command.
 func NewUninstallCmd() *cobra.Command {
 	var shellFlag string
 
@@ -17,6 +18,7 @@ func NewUninstallCmd() *cobra.Command {
 		Use:   "uninstall-autocomplete",
 		Short: "Uninstall shell completion for pics",
 		Long:  `Uninstall shell completion script for the pics CLI.`,
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			home, err := os.UserHomeDir()
 			if err != nil {
@@ -36,8 +38,8 @@ func runUninstall(shellFlag string, home string) error {
 	var shell Shell
 	var err error
 
-	if shellFlag != "" {
-		shell = Shell(shellFlag)
+	if strings.TrimSpace(shellFlag) != "" {
+		shell = normaliseShell(shellFlag)
 	} else {
 		shell, err = DetectShell()
 		if err != nil {
@@ -52,8 +54,16 @@ func runUninstall(shellFlag string, home string) error {
 	}
 
 	// Check if completion is installed
-	if _, err := os.Stat(installPath); os.IsNotExist(err) {
-		return fmt.Errorf("completion not installed for %s (expected at %s)", shell, installPath)
+	if _, err := os.Stat(installPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("completion not installed for %s (expected at %s)", shell, installPath)
+		}
+		return fmt.Errorf("failed to inspect completion file %s: %w", installPath, err)
+	}
+
+	// Remove completion file before updating shell configuration
+	if err := os.Remove(installPath); err != nil {
+		return fmt.Errorf("failed to remove completion file: %w", err)
 	}
 
 	// Disable auto-load for bash
@@ -63,11 +73,6 @@ func runUninstall(shellFlag string, home string) error {
 			// Non-fatal: warn but continue
 			fmt.Printf("Warning: could not disable auto-load: %v\n", err)
 		}
-	}
-
-	// Remove completion file
-	if err := os.Remove(installPath); err != nil {
-		return fmt.Errorf("failed to remove completion file: %w", err)
 	}
 
 	fmt.Printf("Shell completion uninstalled successfully for %s\n", shell)
@@ -95,25 +100,37 @@ func printCleanupInstructions(shell Shell) {
 	}
 }
 
-// disableBashAutoLoad removes the source line from the bash completion file.
+// disableBashAutoLoad removes exact active source lines for installPath from the bash completion file.
 // bashCompletionFile is injected for testability (production: ~/.bash_completion).
 func disableBashAutoLoad(bashCompletionFile, installPath string) error {
-	content, err := os.ReadFile(bashCompletionFile)
+	info, err := os.Stat(bashCompletionFile)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil // Nothing to remove
 		}
 		return err
 	}
 
-	// Remove any line containing the install path (handles different source syntaxes)
-	lines := strings.Split(string(content), "\n")
-	var newLines []string
-	for _, line := range lines {
-		if !strings.Contains(line, installPath) {
-			newLines = append(newLines, line)
-		}
+	content, err := os.ReadFile(bashCompletionFile)
+	if err != nil {
+		return err
 	}
 
-	return os.WriteFile(bashCompletionFile, []byte(strings.Join(newLines, "\n")), 0644)
+	// Remove only active source/. lines matching the exact installPath
+	lines := strings.Split(string(content), "\n")
+	newLines := make([]string, 0, len(lines))
+	removed := false
+	for _, line := range lines {
+		if isBashSourceLine(line, installPath) {
+			removed = true
+			continue
+		}
+		newLines = append(newLines, line)
+	}
+
+	if !removed {
+		return nil
+	}
+
+	return os.WriteFile(bashCompletionFile, []byte(strings.Join(newLines, "\n")), info.Mode().Perm())
 }
