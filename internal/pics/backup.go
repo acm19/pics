@@ -415,20 +415,25 @@ func (b *s3Backup) createTarGz(sourceDir, targetFile string) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	writeErr := writeTarGz(sourceDir, file)
+	return errors.Join(writeErr, file.Close())
+}
 
-	gzWriter := gzip.NewWriter(file)
-	defer gzWriter.Close()
-
+func writeTarGz(sourceDir string, dst io.Writer) error {
+	gzWriter := gzip.NewWriter(dst)
 	tarWriter := tar.NewWriter(gzWriter)
-	defer tarWriter.Close()
 
 	// Get the base directory name to include in archive paths
 	baseName := filepath.Base(sourceDir)
 
-	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
+	walkErr := filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
+		}
+
+		// Restore only handles directories and regular files.
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("cannot archive symbolic link %q", path)
 		}
 
 		// Create tar header
@@ -443,12 +448,7 @@ func (b *s3Backup) createTarGz(sourceDir, targetFile string) error {
 			return err
 		}
 
-		// Include the directory name in the archive path
-		if relPath == "." {
-			header.Name = baseName
-		} else {
-			header.Name = filepath.Join(baseName, relPath)
-		}
+		header.Name = filepath.ToSlash(filepath.Join(baseName, relPath))
 
 		// Write header
 		if err := tarWriter.WriteHeader(header); err != nil {
@@ -468,14 +468,11 @@ func (b *s3Backup) createTarGz(sourceDir, targetFile string) error {
 
 		// Copy file content and close immediately (not defer in loop)
 		_, copyErr := io.Copy(tarWriter, f)
-		f.Close()
-
-		if copyErr != nil {
-			return copyErr
-		}
-
-		return nil
+		return errors.Join(copyErr, f.Close())
 	})
+
+	// Flush the tar footer before the gzip trailer, even when the walk failed.
+	return errors.Join(walkErr, tarWriter.Close(), gzWriter.Close())
 }
 
 // uploadToS3 uploads a file to S3 directly into Glacier Deep Archive storage class
