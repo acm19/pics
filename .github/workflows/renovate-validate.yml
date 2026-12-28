@@ -1,0 +1,38 @@
+name: Validate Renovate Config
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'renovate.json'
+      - '.github/workflows/renovate-validate.yml'
+  pull_request:
+    paths:
+      - 'renovate.json'
+      - '.github/workflows/renovate-validate.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Validate Renovate Config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - name: Validate Renovate configuration
+        run: npx --yes --package renovate -- renovate-config-validator --no-global --strict renovate.json
