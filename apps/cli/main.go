@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/acm19/pics/apps/cli/completion"
 	"github.com/acm19/pics/internal/logger"
@@ -18,10 +20,11 @@ import (
 var version = "dev"
 
 var rootCmd = &cobra.Command{
-	Use:     "pics",
-	Short:   "A Go application for organising and compressing photos and videos",
-	Long:    `Pics helps you organise media files, compress images, and backup/restore to S3.`,
-	Version: version,
+	Use:          "pics",
+	Short:        "A Go application for organising and compressing photos and videos",
+	Long:         `Pics helps you organise media files, compress images, and backup/restore to S3.`,
+	Version:      version,
+	SilenceUsage: true,
 }
 
 var parseCmd = &cobra.Command{
@@ -29,7 +32,7 @@ var parseCmd = &cobra.Command{
 	Short: "Process and organise media files",
 	Long:  `Copies media files from source subdirectories, optionally compresses JPEGs, organises into date-based directories, and separates regular videos and iPhone live videos.`,
 	Args:  cobra.ExactArgs(2),
-	Run:   runParse,
+	RunE:  runParse,
 }
 
 var renameCmd = &cobra.Command{
@@ -37,7 +40,7 @@ var renameCmd = &cobra.Command{
 	Short: "Rename a date-based directory and its media",
 	Long:  `Renames a date-based directory (format: YYYY MM Month DD [current-name]) and updates all image, live video, and video filenames.`,
 	Args:  cobra.ExactArgs(2),
-	Run:   runRename,
+	RunE:  runRename,
 }
 
 var backupCmd = &cobra.Command{
@@ -45,7 +48,7 @@ var backupCmd = &cobra.Command{
 	Short: "Backup directories to S3",
 	Long:  `Creates tar.gz archives of each subdirectory and uploads to S3 with deduplication (MD5 hash comparison).`,
 	Args:  cobra.ExactArgs(2),
-	Run:   runBackup,
+	RunE:  runBackup,
 }
 
 var thawCmd = &cobra.Command{
@@ -53,7 +56,7 @@ var thawCmd = &cobra.Command{
 	Short: "Initiate Glacier / Deep Archive thaw for S3 backups",
 	Long:  `Initiates S3 Glacier / Deep Archive restore requests for archived backup objects so they can be downloaded with 'pics restore'.`,
 	Args:  cobra.ExactArgs(1),
-	Run:   runThaw,
+	RunE:  runThaw,
 }
 
 var restoreCmd = &cobra.Command{
@@ -61,7 +64,7 @@ var restoreCmd = &cobra.Command{
 	Short: "Restore directories from S3",
 	Long:  `Downloads and extracts backup archives from S3 with optional date-range filtering. Archived Glacier / Deep Archive objects must be thawed first using 'pics thaw'.`,
 	Args:  cobra.ExactArgs(2),
-	Run:   runRestore,
+	RunE:  runRestore,
 }
 
 var (
@@ -90,7 +93,7 @@ func init() {
 	// Parse command flags
 	defaultParse := pics.DefaultParseOptions()
 	parseCmd.Flags().BoolVarP(&parseFlags.compressJPEGs, "compress", "c", defaultParse.CompressJPEGs, "Enable JPEG compression")
-	parseCmd.Flags().IntVarP(&parseFlags.jpegQuality, "rate", "r", defaultParse.JPEGQuality, "JPEG compression quality (0-100)")
+	parseCmd.Flags().IntVarP(&parseFlags.jpegQuality, "rate", "r", defaultParse.JPEGQuality, "JPEG compression quality (1-100)")
 
 	// Backup command flags
 	backupCmd.Flags().IntVarP(&backupFlags.maxConcurrent, "max-concurrent", "c", 5, "Maximum concurrent operations")
@@ -122,122 +125,146 @@ func main() {
 	}
 }
 
-func runParse(cmd *cobra.Command, args []string) {
+func runParse(cmd *cobra.Command, args []string) error {
 	sourceDir := args[0]
 	targetDir := args[1]
 
-	// Initialise exiftool for this command
-	et, err := exiftool.NewExiftool()
-	if err != nil {
-		logger.Error("Failed to initialise exiftool", "error", err)
-		os.Exit(1)
+	if parseFlags.compressJPEGs && (parseFlags.jpegQuality < 1 || parseFlags.jpegQuality > 100) {
+		return fmt.Errorf("invalid --rate value %d: must be between 1 and 100 when --compress is enabled", parseFlags.jpegQuality)
 	}
-	defer et.Close()
 
 	fileStats := pics.NewFileStats()
 	if err := fileStats.ValidateDirectories(sourceDir, targetDir); err != nil {
-		logger.Error("Directory validation failed", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("directory validation failed: %w", err)
 	}
+
+	sourceCount, err := fileStats.GetFileCount(sourceDir)
+	if err != nil {
+		return fmt.Errorf("error counting source files: %w", err)
+	}
+
+	initialTargetCount, err := fileStats.GetFileCount(targetDir)
+	if err != nil {
+		return fmt.Errorf("error counting initial target files: %w", err)
+	}
+
+	// Initialise exiftool after validating flags and directories
+	et, err := exiftool.NewExiftool()
+	if err != nil {
+		return fmt.Errorf("failed to initialise exiftool: %w", err)
+	}
+	defer et.Close()
 
 	opts := pics.DefaultParseOptions()
 	opts.CompressJPEGs = parseFlags.compressJPEGs
 	opts.JPEGQuality = parseFlags.jpegQuality
-
-	sourceCount, err := fileStats.GetFileCount(sourceDir)
-	if err != nil {
-		logger.Error("Error counting source files", "error", err)
-		os.Exit(1)
-	}
 
 	logger.Info("Starting media parsing", "source", sourceDir, "target", targetDir)
 	organiser := pics.NewFileOrganiser(et)
 	exifWriter := pics.NewExifWriter(et)
 	parser := pics.NewMediaParser("", organiser, exifWriter)
 	if err := parser.Parse(sourceDir, targetDir, opts); err != nil {
-		logger.Error("Parse failed", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("parse failed: %w", err)
 	}
 
 	targetCount, err := fileStats.GetFileCount(targetDir)
 	if err != nil {
-		logger.Error("Error counting target files", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("error counting target files: %w", err)
 	}
 
-	if sourceCount != targetCount {
-		logger.Error("File count mismatch", "source_files", sourceCount, "target_files", targetCount, "difference", targetCount-sourceCount)
-		os.Exit(1)
+	addedCount := targetCount - initialTargetCount
+	if sourceCount != addedCount {
+		return fmt.Errorf("file count mismatch: source_files=%d added_target_files=%d difference=%d", sourceCount, addedCount, addedCount-sourceCount)
 	}
 
 	logger.Info("Processing completed successfully", "files_processed", sourceCount, "verification", "source and target file counts match")
+	return nil
 }
 
-func runRename(cmd *cobra.Command, args []string) {
+func runRename(cmd *cobra.Command, args []string) error {
 	directory := args[0]
 	newName := args[1]
+
+	// Validate directory before initialising exiftool
+	info, err := os.Stat(directory)
+	if err != nil {
+		return fmt.Errorf("directory does not exist: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("path is not a directory: %s", directory)
+	}
 
 	// Initialise exiftool for this command
 	et, err := exiftool.NewExiftool()
 	if err != nil {
-		logger.Error("Failed to initialise exiftool", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialise exiftool: %w", err)
 	}
 	defer et.Close()
 
 	renamer := pics.NewDirectoryRenamer(et)
 	if err := renamer.RenameDirectory(directory, newName); err != nil {
-		logger.Error("Rename failed", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("rename failed: %w", err)
 	}
 
 	logger.Info("Rename completed successfully")
+	return nil
 }
 
-func runBackup(cmd *cobra.Command, args []string) {
+func runBackup(cmd *cobra.Command, args []string) error {
 	sourceDir := args[0]
 	bucket := args[1]
 
-	// Validate source directory exists
-	if info, err := os.Stat(sourceDir); err != nil {
-		logger.Error("Source directory does not exist", "directory", sourceDir, "error", err)
-		os.Exit(1)
-	} else if !info.IsDir() {
-		logger.Error("Source path is not a directory", "path", sourceDir)
-		os.Exit(1)
+	if backupFlags.maxConcurrent < 1 {
+		return fmt.Errorf("invalid --max-concurrent value %d: must be at least 1", backupFlags.maxConcurrent)
 	}
 
-	// Create backup instance
-	ctx := context.Background()
+	// Validate source directory exists
+	if info, err := os.Stat(sourceDir); err != nil {
+		return fmt.Errorf("source directory does not exist: %w", err)
+	} else if !info.IsDir() {
+		return fmt.Errorf("source path is not a directory: %s", sourceDir)
+	}
+
+	// Create cancellable context for graceful shutdown on SIGINT/SIGTERM
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	backup, err := pics.NewS3Backup(ctx)
 	if err != nil {
-		logger.Error("Failed to initialise backup", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialise backup: %w", err)
 	}
 
 	logger.Info("Starting backup", "source", sourceDir, "bucket", bucket, "max_concurrent", backupFlags.maxConcurrent)
 	if err := backup.BackupDirectories(ctx, sourceDir, bucket, backupFlags.maxConcurrent, nil); err != nil {
-		logger.Error("Backup failed", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: %w", err)
 	}
 
 	logger.Info("Backup completed successfully")
+	return nil
 }
 
-func runThaw(cmd *cobra.Command, args []string) {
+func runThaw(cmd *cobra.Command, args []string) error {
 	bucket := args[0]
+
+	if thawFlags.maxConcurrent < 1 {
+		return fmt.Errorf("invalid --max-concurrent value %d: must be at least 1", thawFlags.maxConcurrent)
+	}
+
+	if thawFlags.restoreDays < 1 {
+		return fmt.Errorf("invalid --restore-days value %d: must be at least 1", thawFlags.restoreDays)
+	}
 
 	filter, err := parseRestoreFilter(thawFlags.fromFilter, thawFlags.toFilter)
 	if err != nil {
-		logger.Error("Invalid date filter", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("invalid date filter: %w", err)
 	}
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	backup, err := pics.NewS3Backup(ctx)
 	if err != nil {
-		logger.Error("Failed to initialise backup", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialise backup: %w", err)
 	}
 
 	opts := pics.DefaultThawOptions()
@@ -248,47 +275,48 @@ func runThaw(cmd *cobra.Command, args []string) {
 
 	logger.Info("Starting Glacier thaw", "bucket", bucket, "tier", opts.Tier, "restore_days", opts.RestoreDays, "max_concurrent", opts.MaxConcurrency, "filter", filter)
 	if err := backup.ThawDirectories(ctx, bucket, opts, nil); err != nil {
-		logger.Error("Thaw failed", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("thaw failed: %w", err)
 	}
 
 	logger.Info("Thaw request completed successfully")
+	return nil
 }
 
-func runRestore(cmd *cobra.Command, args []string) {
+func runRestore(cmd *cobra.Command, args []string) error {
 	bucket := args[0]
 	targetDir := args[1]
 
+	if restoreFlags.maxConcurrent < 1 {
+		return fmt.Errorf("invalid --max-concurrent value %d: must be at least 1", restoreFlags.maxConcurrent)
+	}
+
 	filter, err := parseRestoreFilter(restoreFlags.fromFilter, restoreFlags.toFilter)
 	if err != nil {
-		logger.Error("Invalid date filter", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("invalid date filter: %w", err)
 	}
 
 	// Validate target directory exists
 	if info, err := os.Stat(targetDir); err != nil {
-		logger.Error("Target directory does not exist", "directory", targetDir, "error", err)
-		os.Exit(1)
+		return fmt.Errorf("target directory does not exist: %w", err)
 	} else if !info.IsDir() {
-		logger.Error("Target path is not a directory", "path", targetDir)
-		os.Exit(1)
+		return fmt.Errorf("target path is not a directory: %s", targetDir)
 	}
 
-	// Create backup instance
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	backup, err := pics.NewS3Backup(ctx)
 	if err != nil {
-		logger.Error("Failed to initialise backup", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialise backup: %w", err)
 	}
 
 	logger.Info("Starting restore", "bucket", bucket, "target", targetDir, "max_concurrent", restoreFlags.maxConcurrent, "filter", filter)
 	if err := backup.RestoreDirectories(ctx, bucket, targetDir, filter, restoreFlags.maxConcurrent, nil); err != nil {
-		logger.Error("Restore failed", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("restore failed: %w", err)
 	}
 
 	logger.Info("Restore completed successfully")
+	return nil
 }
 
 // parseRestoreFilter parses optional --from and --to date range flags.
@@ -311,6 +339,22 @@ func parseRestoreFilter(from, to string) (pics.RestoreFilter, error) {
 		}
 		filter.ToYear = year
 		filter.ToMonth = month
+	}
+
+	// Reject inverted ranges when both bounds are set, treating year-only
+	// bounds as January (from) through December (to).
+	if filter.FromYear > 0 && filter.ToYear > 0 {
+		fromMonth := filter.FromMonth
+		if fromMonth == 0 {
+			fromMonth = 1
+		}
+		toMonth := filter.ToMonth
+		if toMonth == 0 {
+			toMonth = 12
+		}
+		if filter.FromYear > filter.ToYear || (filter.FromYear == filter.ToYear && fromMonth > toMonth) {
+			return filter, fmt.Errorf("invalid date range: --from (%s) must be less than or equal to --to (%s)", from, to)
+		}
 	}
 
 	return filter, nil
