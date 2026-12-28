@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,13 @@ func TestNewInstallCmd(t *testing.T) {
 
 	if cmd.Use != "install-autocomplete" {
 		t.Errorf("NewInstallCmd().Use = %v, want install-autocomplete", cmd.Use)
+	}
+
+	if cmd.Args == nil {
+		t.Fatal("NewInstallCmd().Args should be set to cobra.NoArgs")
+	}
+	if err := cmd.Args(cmd, []string{"unexpected"}); err == nil {
+		t.Error("NewInstallCmd() should reject positional arguments")
 	}
 
 	// Verify shell flag exists
@@ -198,7 +206,7 @@ func TestEnableBashAutoLoad(t *testing.T) {
 		t.Fatalf("Failed to read bash completion file: %v", err)
 	}
 
-	expectedLine := "source " + installPath
+	expectedLine := "source " + quoteBashPath(installPath)
 	if !strings.Contains(string(content), expectedLine) {
 		t.Errorf("expected source line %q in file, got %q", expectedLine, string(content))
 	}
@@ -251,7 +259,7 @@ func TestEnableBashAutoLoad_ExistingContent(t *testing.T) {
 	}
 
 	// Verify new source line was added
-	expectedLine := "source " + installPath
+	expectedLine := "source " + quoteBashPath(installPath)
 	if !strings.Contains(string(content), expectedLine) {
 		t.Errorf("expected source line %q in file, got %q", expectedLine, string(content))
 	}
@@ -279,9 +287,116 @@ func TestEnableBashAutoLoad_ExistingContentWithTrailingNewline(t *testing.T) {
 	}
 
 	// Verify no double newlines were created
-	if strings.Contains(string(content), "\n\nsource "+installPath) {
+	if strings.Contains(string(content), "\n\nsource "+quoteBashPath(installPath)) {
 		t.Error("double newline was created before source line")
 	}
+}
+
+func TestEnableBashAutoLoad_NotFooledByCommentsOrPrefixMatches(t *testing.T) {
+	tmpDir := t.TempDir()
+	bashCompletionFile := filepath.Join(tmpDir, ".bash_completion")
+	installPath := filepath.Join(tmpDir, ".bash_completion.d", "pics")
+
+	existingContent := "# source " + quoteBashPath(installPath) + "\nsource " + quoteBashPath(installPath+"-extra") + "\n"
+	if err := os.WriteFile(bashCompletionFile, []byte(existingContent), 0644); err != nil {
+		t.Fatalf("Failed to write existing content: %v", err)
+	}
+
+	if err := enableBashAutoLoad(bashCompletionFile, installPath); err != nil {
+		t.Fatalf("enableBashAutoLoad() error = %v", err)
+	}
+
+	content, err := os.ReadFile(bashCompletionFile)
+	if err != nil {
+		t.Fatalf("Failed to read bash completion file: %v", err)
+	}
+
+	expectedLine := "source " + quoteBashPath(installPath)
+	found := false
+	for _, line := range strings.Split(string(content), "\n") {
+		if line == expectedLine {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected active source line %q to be added, got:\n%s", expectedLine, string(content))
+	}
+}
+
+func TestEnableBashAutoLoad_SpacesInPath(t *testing.T) {
+	tmpDir := filepath.Join(t.TempDir(), "home with spaces")
+	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		t.Fatalf("Failed to create home directory: %v", err)
+	}
+	bashCompletionFile := filepath.Join(tmpDir, ".bash_completion")
+	installPath := filepath.Join(tmpDir, ".bash_completion.d", "pics")
+
+	if err := enableBashAutoLoad(bashCompletionFile, installPath); err != nil {
+		t.Fatalf("enableBashAutoLoad() error = %v", err)
+	}
+
+	content, err := os.ReadFile(bashCompletionFile)
+	if err != nil {
+		t.Fatalf("Failed to read bash completion file: %v", err)
+	}
+
+	expectedLine := "source '" + installPath + "'\n"
+	if string(content) != expectedLine {
+		t.Errorf("got %q, want %q", string(content), expectedLine)
+	}
+}
+
+func TestEnableBashAutoLoad_ReadError(t *testing.T) {
+	tmpDir := t.TempDir()
+	// A directory at ~/.bash_completion triggers a non-NotExist read error.
+	bashCompletionFile := filepath.Join(tmpDir, ".bash_completion")
+	if err := os.Mkdir(bashCompletionFile, 0755); err != nil {
+		t.Fatalf("Failed to create directory: %v", err)
+	}
+
+	installPath := filepath.Join(tmpDir, ".bash_completion.d", "pics")
+	if err := enableBashAutoLoad(bashCompletionFile, installPath); err == nil {
+		t.Error("expected error when ~/.bash_completion is a directory")
+	}
+}
+
+func TestRunInstall_CaseInsensitiveShell(t *testing.T) {
+	tmpDir := t.TempDir()
+	rootCmd := &cobra.Command{Use: "pics"}
+
+	if err := runInstall(rootCmd, "  ZSH ", tmpDir); err != nil {
+		t.Fatalf("runInstall(ZSH) error = %v, want nil", err)
+	}
+
+	expectedPath := filepath.Join(tmpDir, ".zsh", "completion", "_pics")
+	if _, err := os.Stat(expectedPath); os.IsNotExist(err) {
+		t.Errorf("runInstall(ZSH) did not create completion file at %s", expectedPath)
+	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create pipe: %v", err)
+	}
+	os.Stdout = w
+	defer func() {
+		os.Stdout = origStdout
+	}()
+
+	fn()
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("failed to close write pipe: %v", err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("failed to read stdout pipe: %v", err)
+	}
+	return string(out)
 }
 
 func TestRunInstall_BashEnablesAutoLoad(t *testing.T) {
@@ -292,9 +407,12 @@ func TestRunInstall_BashEnablesAutoLoad(t *testing.T) {
 		Short: "Test command",
 	}
 
-	err := runInstall(rootCmd, "bash", tmpDir)
-	if err != nil {
-		t.Fatalf("runInstall(bash) error = %v, want nil", err)
+	var installErr error
+	output := captureStdout(t, func() {
+		installErr = runInstall(rootCmd, "bash", tmpDir)
+	})
+	if installErr != nil {
+		t.Fatalf("runInstall(bash) error = %v, want nil", installErr)
 	}
 
 	// Verify completion script was created
@@ -303,15 +421,47 @@ func TestRunInstall_BashEnablesAutoLoad(t *testing.T) {
 		t.Errorf("runInstall(bash) did not create completion file at %s", expectedPath)
 	}
 
-	// Verify auto-load was enabled
+	// Verify auto-load was enabled with quoted path
 	bashCompletionFile := filepath.Join(tmpDir, ".bash_completion")
 	content, err := os.ReadFile(bashCompletionFile)
 	if err != nil {
 		t.Fatalf("Failed to read bash completion file: %v", err)
 	}
 
-	expectedLine := "source " + expectedPath
+	expectedLine := "source " + quoteBashPath(expectedPath)
 	if !strings.Contains(string(content), expectedLine) {
 		t.Errorf("expected source line %q in .bash_completion, got %q", expectedLine, string(content))
+	}
+
+	if !strings.Contains(output, "Completion is now active") {
+		t.Errorf("expected activation confirmation in stdout, got:\n%s", output)
+	}
+}
+
+func TestRunInstall_BashAutoLoadFailureDoesNotClaimActive(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Make ~/.bash_completion a directory so enableBashAutoLoad fails.
+	if err := os.Mkdir(filepath.Join(tmpDir, ".bash_completion"), 0755); err != nil {
+		t.Fatalf("Failed to create blocking directory: %v", err)
+	}
+
+	rootCmd := &cobra.Command{
+		Use:   "pics",
+		Short: "Test command",
+	}
+
+	var installErr error
+	output := captureStdout(t, func() {
+		installErr = runInstall(rootCmd, "bash", tmpDir)
+	})
+	if installErr != nil {
+		t.Fatalf("runInstall(bash) error = %v, want nil (auto-load failure is non-fatal)", installErr)
+	}
+
+	if strings.Contains(output, "Completion is now active") {
+		t.Errorf("should not print 'Completion is now active' when auto-load failed, got:\n%s", output)
+	}
+	if !strings.Contains(output, "Warning: could not enable auto-load") {
+		t.Errorf("expected warning when auto-load fails, got:\n%s", output)
 	}
 }

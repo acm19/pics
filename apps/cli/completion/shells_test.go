@@ -46,6 +46,34 @@ func TestDetectShell(t *testing.T) {
 			skipOnWin: true,
 		},
 		{
+			name:      "detect uppercase bash with exe suffix",
+			shellEnv:  "/usr/bin/BASH.EXE",
+			want:      Bash,
+			wantErr:   false,
+			skipOnWin: false,
+		},
+		{
+			name:      "detect lowercase zsh with exe suffix",
+			shellEnv:  "/usr/bin/zsh.exe",
+			want:      Zsh,
+			wantErr:   false,
+			skipOnWin: false,
+		},
+		{
+			name:      "detect mixed-case fish",
+			shellEnv:  "/usr/local/bin/Fish",
+			want:      Fish,
+			wantErr:   false,
+			skipOnWin: false,
+		},
+		{
+			name:      "detect pwsh with exe suffix",
+			shellEnv:  "/usr/bin/pwsh.exe",
+			want:      Powershell,
+			wantErr:   false,
+			skipOnWin: false,
+		},
+		{
 			name:      "unsupported shell",
 			shellEnv:  "/bin/tcsh",
 			want:      "",
@@ -166,3 +194,161 @@ func TestGetInstallPath_Fish(t *testing.T) {
 	}
 }
 
+func TestNormaliseShell(t *testing.T) {
+	tests := []struct {
+		input string
+		want  Shell
+	}{
+		{"bash", Bash},
+		{"BASH", Bash},
+		{"  Zsh  ", Zsh},
+		{"Fish.EXE", Fish},
+		{"PowerShell.exe", Powershell},
+		{"pwsh", Powershell},
+		{"pwsh.exe", Powershell},
+		{"  PWSH.EXE  ", Powershell},
+	}
+
+	for _, tt := range tests {
+		if got := normaliseShell(tt.input); got != tt.want {
+			t.Errorf("normaliseShell(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestQuoteBashPath(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		want string
+	}{
+		{
+			name: "standard path",
+			path: "/home/user/.bash_completion.d/pics",
+			want: "'/home/user/.bash_completion.d/pics'",
+		},
+		{
+			name: "path with spaces",
+			path: "/home/jane doe/.bash_completion.d/pics",
+			want: "'/home/jane doe/.bash_completion.d/pics'",
+		},
+		{
+			name: "path with single quote",
+			path: "/home/o'brien/.bash_completion.d/pics",
+			want: `'/home/o'\''brien/.bash_completion.d/pics'`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := quoteBashPath(tt.path); got != tt.want {
+				t.Errorf("quoteBashPath(%q) = %q, want %q", tt.path, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsBashSourceLine(t *testing.T) {
+	installPath := "/home/jane doe/.bash_completion.d/pics"
+	quotePath := "/home/o'brien/.bash_completion.d/pics"
+
+	tests := []struct {
+		name        string
+		line        string
+		installPath string
+		want        bool
+	}{
+		{
+			name:        "single-quoted source line",
+			line:        "source '/home/jane doe/.bash_completion.d/pics'",
+			installPath: installPath,
+			want:        true,
+		},
+		{
+			name:        "double-quoted source line",
+			line:        `source "/home/jane doe/.bash_completion.d/pics"`,
+			installPath: installPath,
+			want:        true,
+		},
+		{
+			name:        "legacy unquoted source line",
+			line:        "source /home/user/.bash_completion.d/pics",
+			installPath: "/home/user/.bash_completion.d/pics",
+			want:        true,
+		},
+		{
+			name:        "dot builtin single-quoted",
+			line:        ". '/home/jane doe/.bash_completion.d/pics'",
+			installPath: installPath,
+			want:        true,
+		},
+		{
+			name:        "dot builtin with leading spaces and tab",
+			line:        "  .\t'/home/jane doe/.bash_completion.d/pics'  ",
+			installPath: installPath,
+			want:        true,
+		},
+		{
+			name:        "escaped single quote in path",
+			line:        `source '/home/o'\''brien/.bash_completion.d/pics'`,
+			installPath: quotePath,
+			want:        true,
+		},
+		{
+			name:        "commented source line ignored",
+			line:        "# source '/home/jane doe/.bash_completion.d/pics'",
+			installPath: installPath,
+			want:        false,
+		},
+		{
+			name:        "prefix matching path ignored",
+			line:        "source '/home/jane doe/.bash_completion.d/pics-extra'",
+			installPath: installPath,
+			want:        false,
+		},
+		{
+			name:        "unquoted prefix matching path ignored",
+			line:        "source /home/user/.bash_completion.d/pics-extra",
+			installPath: "/home/user/.bash_completion.d/pics",
+			want:        false,
+		},
+		{
+			name:        "unrelated command containing path ignored",
+			line:        "echo '/home/jane doe/.bash_completion.d/pics'",
+			installPath: installPath,
+			want:        false,
+		},
+		{
+			name:        "source prefix identifier ignored",
+			line:        "source_helper '/home/jane doe/.bash_completion.d/pics'",
+			installPath: installPath,
+			want:        false,
+		},
+		{
+			name:        "dot without space ignored",
+			line:        "./home/user/.bash_completion.d/pics",
+			installPath: "/home/user/.bash_completion.d/pics",
+			want:        false,
+		},
+		{
+			name:        "compound command ignored",
+			line:        "source '/home/jane doe/.bash_completion.d/pics' && echo loaded",
+			installPath: installPath,
+			want:        false,
+		},
+		{
+			name:        "empty line ignored",
+			line:        "   ",
+			installPath: installPath,
+			want:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isBashSourceLine(tt.line, tt.installPath); got != tt.want {
+				t.Errorf("isBashSourceLine(%q, %q) = %v, want %v", tt.line, tt.installPath, got, tt.want)
+			}
+		})
+	}
+}

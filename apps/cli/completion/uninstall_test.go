@@ -16,6 +16,13 @@ func TestNewUninstallCmd(t *testing.T) {
 		t.Errorf("NewUninstallCmd().Use = %v, want uninstall-autocomplete", cmd.Use)
 	}
 
+	if cmd.Args == nil {
+		t.Fatal("NewUninstallCmd().Args should be set to cobra.NoArgs")
+	}
+	if err := cmd.Args(cmd, []string{"unexpected"}); err == nil {
+		t.Error("NewUninstallCmd() should reject positional arguments")
+	}
+
 	// Verify shell flag exists
 	shellFlag := cmd.Flags().Lookup("shell")
 	if shellFlag == nil {
@@ -267,5 +274,99 @@ func TestRunUninstall_BashDisablesAutoLoad(t *testing.T) {
 	}
 	if strings.Contains(string(content), expectedPath) {
 		t.Errorf("runUninstall(bash) did not disable auto-load, file contains:\n%s", string(content))
+	}
+}
+
+func TestDisableBashAutoLoad_PreservesPrefixMatchesAndComments(t *testing.T) {
+	tmpDir := t.TempDir()
+	bashCompletionFile := filepath.Join(tmpDir, ".bash_completion")
+	installPath := filepath.Join(tmpDir, ".bash_completion.d", "pics")
+
+	lines := []string{
+		"# source " + quoteBashPath(installPath),
+		"source " + quoteBashPath(installPath+"-extra"),
+		"source " + quoteBashPath(installPath),
+		". " + quoteBashPath(installPath),
+		"source " + installPath,
+		"source " + quoteBashPath(installPath) + " && echo custom",
+		"source /other/completion",
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(bashCompletionFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to write bash completion file: %v", err)
+	}
+
+	if err := disableBashAutoLoad(bashCompletionFile, installPath); err != nil {
+		t.Fatalf("disableBashAutoLoad() error = %v", err)
+	}
+
+	newContent, err := os.ReadFile(bashCompletionFile)
+	if err != nil {
+		t.Fatalf("Failed to read bash completion file: %v", err)
+	}
+
+	got := string(newContent)
+	for _, preserved := range []string{
+		"# source " + quoteBashPath(installPath),
+		"source " + quoteBashPath(installPath+"-extra"),
+		"source " + quoteBashPath(installPath) + " && echo custom",
+		"source /other/completion",
+	} {
+		if !strings.Contains(got, preserved) {
+			t.Errorf("expected %q to be preserved, got:\n%s", preserved, got)
+		}
+	}
+
+	for _, line := range strings.Split(got, "\n") {
+		if isBashSourceLine(line, installPath) {
+			t.Errorf("expected active source line %q to be removed, got:\n%s", line, got)
+		}
+	}
+}
+
+func TestRunUninstall_CaseInsensitiveShell(t *testing.T) {
+	tmpDir := t.TempDir()
+	rootCmd := &cobra.Command{Use: "pics"}
+
+	if err := runInstall(rootCmd, "bash", tmpDir); err != nil {
+		t.Fatalf("runInstall(bash) error = %v", err)
+	}
+
+	if err := runUninstall("BASH", tmpDir); err != nil {
+		t.Fatalf("runUninstall(BASH) error = %v", err)
+	}
+
+	expectedPath := filepath.Join(tmpDir, ".bash_completion.d", "pics")
+	if _, err := os.Stat(expectedPath); !os.IsNotExist(err) {
+		t.Errorf("expected completion file %s to be removed", expectedPath)
+	}
+}
+
+func TestRunUninstall_DoesNotEditBashCompletionIfRemoveFails(t *testing.T) {
+	tmpDir := t.TempDir()
+	installPath := filepath.Join(tmpDir, ".bash_completion.d", "pics")
+	// Create a non-empty directory at installPath so os.Remove fails.
+	if err := os.MkdirAll(filepath.Join(installPath, "nested"), 0755); err != nil {
+		t.Fatalf("Failed to create blocking directory: %v", err)
+	}
+
+	bashCompletionFile := filepath.Join(tmpDir, ".bash_completion")
+	original := "source " + quoteBashPath(installPath) + "\n"
+	if err := os.WriteFile(bashCompletionFile, []byte(original), 0644); err != nil {
+		t.Fatalf("Failed to write bash completion file: %v", err)
+	}
+
+	err := runUninstall("bash", tmpDir)
+	if err == nil {
+		t.Fatal("expected runUninstall to fail when os.Remove fails")
+	}
+
+	// ~/.bash_completion must remain untouched because script removal happens first.
+	after, readErr := os.ReadFile(bashCompletionFile)
+	if readErr != nil {
+		t.Fatalf("Failed to read bash completion file: %v", readErr)
+	}
+	if string(after) != original {
+		t.Errorf("~/.bash_completion was modified despite removal failure: got %q, want %q", string(after), original)
 	}
 }

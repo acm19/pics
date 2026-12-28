@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,7 +10,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// NewInstallCmd creates the install-autocomplete command
+// NewInstallCmd creates the install-autocomplete command.
 func NewInstallCmd(rootCmd *cobra.Command) *cobra.Command {
 	var shellFlag string
 
@@ -29,6 +30,7 @@ The completion script enables tab completion for:
   - thaw: --max-concurrent, --from, --to, --tier, --restore-days
   - restore: --max-concurrent, --from, --to
 - File paths and directories`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			home, err := os.UserHomeDir()
 			if err != nil {
@@ -48,8 +50,8 @@ func runInstall(rootCmd *cobra.Command, shellFlag string, home string) error {
 	var shell Shell
 	var err error
 
-	if shellFlag != "" {
-		shell = Shell(shellFlag)
+	if strings.TrimSpace(shellFlag) != "" {
+		shell = normaliseShell(shellFlag)
 	} else {
 		shell, err = DetectShell()
 		if err != nil {
@@ -75,11 +77,14 @@ func runInstall(rootCmd *cobra.Command, shellFlag string, home string) error {
 	}
 
 	// Enable auto-load for bash
+	autoLoadEnabled := false
 	if shell == Bash {
 		bashCompletionFile := filepath.Join(home, ".bash_completion")
 		if err := enableBashAutoLoad(bashCompletionFile, installPath); err != nil {
-			// Non-fatal: warn but continue
+			// Non-fatal: warn and instruct the user to enable manually
 			fmt.Printf("Warning: could not enable auto-load: %v\n", err)
+		} else {
+			autoLoadEnabled = true
 		}
 	}
 
@@ -87,7 +92,7 @@ func runInstall(rootCmd *cobra.Command, shellFlag string, home string) error {
 	fmt.Printf("Completion script location: %s\n", installPath)
 
 	// Print shell-specific activation instructions
-	printActivationInstructions(shell, installPath)
+	printActivationInstructions(shell, installPath, autoLoadEnabled)
 
 	return nil
 }
@@ -97,26 +102,42 @@ func writeCompletionScript(rootCmd *cobra.Command, shell Shell, path string) err
 	if err != nil {
 		return fmt.Errorf("failed to create completion file: %w", err)
 	}
-	defer file.Close()
 
+	var genErr error
 	switch shell {
 	case Bash:
-		return rootCmd.GenBashCompletionV2(file, true)
+		genErr = rootCmd.GenBashCompletionV2(file, true)
 	case Zsh:
-		return rootCmd.GenZshCompletion(file)
+		genErr = rootCmd.GenZshCompletion(file)
 	case Fish:
-		return rootCmd.GenFishCompletion(file, true)
+		genErr = rootCmd.GenFishCompletion(file, true)
 	case Powershell:
-		return rootCmd.GenPowerShellCompletionWithDesc(file)
+		genErr = rootCmd.GenPowerShellCompletionWithDesc(file)
 	default:
-		return fmt.Errorf("unsupported shell: %s", shell)
+		genErr = fmt.Errorf("unsupported shell: %s", shell)
 	}
+
+	closeErr := file.Close()
+	if genErr != nil {
+		_ = os.Remove(path)
+		return genErr
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close completion file: %w", closeErr)
+	}
+	return nil
 }
 
-func printActivationInstructions(shell Shell, installPath string) {
+func printActivationInstructions(shell Shell, installPath string, autoLoadEnabled bool) {
 	switch shell {
 	case Bash:
-		fmt.Println("\nCompletion is now active. Open a new terminal to use it.")
+		if autoLoadEnabled {
+			fmt.Println("\nCompletion is now active. Open a new terminal to use it.")
+		} else {
+			fmt.Println("\nTo activate completion, add this to your ~/.bash_completion or ~/.bashrc:")
+			fmt.Printf("  source %s\n", quoteBashPath(installPath))
+			fmt.Println("\nThen open a new terminal to use it.")
+		}
 
 	case Zsh:
 		fmt.Println("\nTo activate completion, ensure this is in your ~/.zshrc:")
@@ -134,18 +155,20 @@ func printActivationInstructions(shell Shell, installPath string) {
 	}
 }
 
-// enableBashAutoLoad adds a source line to the bash completion file.
+// enableBashAutoLoad adds a quoted source line to the bash completion file.
 // bashCompletionFile is injected for testability (production: ~/.bash_completion).
 func enableBashAutoLoad(bashCompletionFile, installPath string) error {
-	sourceLine := fmt.Sprintf("source %s", installPath)
+	sourceLine := fmt.Sprintf("source %s", quoteBashPath(installPath))
 
 	// Read existing content (if any)
-	content, _ := os.ReadFile(bashCompletionFile)
+	content, err := os.ReadFile(bashCompletionFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to read %s: %w", bashCompletionFile, err)
+	}
 
-	// Check if already present anywhere in file (idempotent)
-	lines := strings.Split(string(content), "\n")
-	for _, line := range lines {
-		if strings.Contains(line, installPath) {
+	// Check if an active source line for installPath is already present (idempotent)
+	for _, line := range strings.Split(string(content), "\n") {
+		if isBashSourceLine(line, installPath) {
 			return nil // Already configured
 		}
 	}
@@ -155,13 +178,19 @@ func enableBashAutoLoad(bashCompletionFile, installPath string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
 	// Add newline if file has content and doesn't end with newline
 	if len(content) > 0 && content[len(content)-1] != '\n' {
-		f.WriteString("\n")
+		if _, err := f.WriteString("\n"); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 
-	_, err = f.WriteString(sourceLine + "\n")
-	return err
+	if _, err := f.WriteString(sourceLine + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+
+	return f.Close()
 }
