@@ -1,24 +1,37 @@
 package logger
 
 import (
+	"io"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 )
 
 var log *slog.Logger
 
 func init() {
-	level := slog.LevelInfo
-	if os.Getenv("DEBUG") != "" {
-		level = slog.LevelDebug
-	}
+	initLogger()
+}
 
+func initLogger() {
+	log = newLogger(os.Stderr, os.Getenv("DEBUG"))
+}
+
+func resolveLogLevel(debugEnv string) slog.Level {
+	enabled, err := strconv.ParseBool(strings.TrimSpace(debugEnv))
+	if err == nil && enabled {
+		return slog.LevelDebug
+	}
+	return slog.LevelInfo
+}
+
+func newLogger(w io.Writer, debugEnv string) *slog.Logger {
 	opts := &slog.HandlerOptions{
-		Level: level,
+		Level: resolveLogLevel(debugEnv),
 	}
-
-	handler := slog.NewTextHandler(os.Stdout, opts)
-	log = slog.New(handler)
+	handler := slog.NewTextHandler(w, opts)
+	return slog.New(handler)
 }
 
 // Info logs at info level.
