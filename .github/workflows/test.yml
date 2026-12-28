@@ -20,19 +20,59 @@ jobs:
       with:
         go-version: '1.27'
 
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: '26'
+
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libimage-exiftool-perl jpegoptim
+        sudo apt-get install -y libimage-exiftool-perl jpegoptim libgtk-3-dev libwebkit2gtk-4.1-dev
 
-    - name: Download Go modules
-      run: go mod download
+    - name: Download and verify Go modules
+      run: |
+        go mod download && go mod verify
+        (cd apps/cli && go mod download && go mod verify)
+        (cd apps/ui && go mod download && go mod verify)
 
-    - name: Run tests
-      run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
+    - name: Vet and test root module
+      run: |
+        go vet ./...
+        go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
+
+    - name: Vet and test CLI module
+      working-directory: apps/cli
+      run: |
+        go vet ./...
+        go test -v -race -coverprofile=../../coverage-cli.txt -covermode=atomic ./...
+
+    - name: Prepare UI placeholders
+      run: |
+        mkdir -p apps/ui/build/resources/linux/lib apps/ui/frontend/dist
+        touch apps/ui/build/resources/linux/exiftool
+        touch apps/ui/build/resources/linux/jpegoptim
+        touch apps/ui/build/resources/linux/lib/placeholder
+        touch apps/ui/frontend/dist/.gitkeep
+
+    - name: Generate Wails frontend bindings
+      working-directory: apps/ui
+      run: go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.1 generate module
+
+    - name: Build UI frontend
+      working-directory: apps/ui/frontend
+      run: |
+        npm ci
+        npm run build
+
+    - name: Vet and test UI module
+      working-directory: apps/ui
+      run: |
+        go vet -tags webkit2_41 ./...
+        go test -v -race -tags webkit2_41 -coverprofile=../../coverage-ui.txt -covermode=atomic ./...
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v7
       with:
-        file: ./coverage.txt
+        files: ./coverage.txt,./coverage-cli.txt,./coverage-ui.txt
         token: ${{ secrets.CODECOV_TOKEN }}
