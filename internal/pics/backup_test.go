@@ -1,10 +1,15 @@
 package pics
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -771,5 +776,542 @@ func TestS3Backup_BackupWithProgressChannel(t *testing.T) {
 	if len(events) > 0 {
 		t.Logf("Sample event: Stage=%s, Current=%d, Total=%d, Message=%s, File=%s",
 			events[0].Stage, events[0].Current, events[0].Total, events[0].Message, events[0].File)
+	}
+}
+
+type tarTestEntry struct {
+	header *tar.Header
+	body   []byte
+}
+
+func buildTarGzBytes(t *testing.T, entries []tarTestEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzWriter := gzip.NewWriter(&buf)
+	tarWriter := tar.NewWriter(gzWriter)
+	for _, e := range entries {
+		hdr := *e.header
+		if hdr.Typeflag == tar.TypeReg && hdr.Size == 0 {
+			hdr.Size = int64(len(e.body))
+		}
+		if err := tarWriter.WriteHeader(&hdr); err != nil {
+			t.Fatalf("Failed to write tar header %q: %v", hdr.Name, err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tarWriter.Write(e.body); err != nil {
+				t.Fatalf("Failed to write tar body %q: %v", hdr.Name, err)
+			}
+		}
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatalf("Failed to close tar writer: %v", err)
+	}
+	if err := gzWriter.Close(); err != nil {
+		t.Fatalf("Failed to close gzip writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeTarGzFile(t *testing.T, dir, name string, data []byte) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatalf("Failed to write archive file: %v", err)
+	}
+	return p
+}
+
+func TestExtract_ValidateTarEntryName(t *testing.T) {
+	validTests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{"simple directory", "vacation", "vacation"},
+		{"directory with trailing slash", "vacation/", "vacation"},
+		{"nested file", "vacation/photos/img.jpg", filepath.Join("vacation", "photos", "img.jpg")},
+		{"dot-slash prefix", "./vacation/img.jpg", filepath.Join("vacation", "img.jpg")},
+		{"duplicate slash", "vacation//img.jpg", filepath.Join("vacation", "img.jpg")},
+	}
+	for _, tt := range validTests {
+		t.Run("valid_"+tt.name, func(t *testing.T) {
+			got, err := validateTarEntryName(tt.input)
+			if err != nil {
+				t.Fatalf("Expected no error for %q, got: %v", tt.input, err)
+			}
+			if got != tt.expected {
+				t.Errorf("validateTarEntryName(%q) = %q, expected %q", tt.input, got, tt.expected)
+			}
+		})
+	}
+
+	invalidInputs := []struct {
+		name  string
+		input string
+	}{
+		{"empty", ""},
+		{"NUL byte", "dir/file\x00.jpg"},
+		{"backslash", `dir\file.jpg`},
+		{"absolute path", "/etc/passwd"},
+		{"parent traversal", "../escape.txt"},
+		{"nested parent traversal", "dir/../../escape.txt"},
+		{"internal parent segment", "dir/../other.txt"},
+		{"single dot", "."},
+		{"dot slash", "./"},
+	}
+	for _, tt := range invalidInputs {
+		t.Run("invalid_"+tt.name, func(t *testing.T) {
+			if got, err := validateTarEntryName(tt.input); err == nil {
+				t.Errorf("Expected error for %q, got clean path %q", tt.input, got)
+			}
+		})
+	}
+}
+
+func TestExtract_MkdirAllInRoot(t *testing.T) {
+	tmpDir := t.TempDir()
+	outsideDir := t.TempDir()
+	root, err := os.OpenRoot(tmpDir)
+	if err != nil {
+		t.Fatalf("Failed to open root: %v", err)
+	}
+	defer root.Close()
+
+	// Empty and "." are no-ops
+	if err := mkdirAllInRoot(root, "", 0o755); err != nil {
+		t.Errorf("Expected nil for empty dir, got: %v", err)
+	}
+	if err := mkdirAllInRoot(root, ".", 0o755); err != nil {
+		t.Errorf("Expected nil for dot dir, got: %v", err)
+	}
+
+	// Nested directory creation and idempotent re-creation
+	if err := mkdirAllInRoot(root, "a/b/c", 0o755); err != nil {
+		t.Fatalf("Expected nested mkdir to succeed, got: %v", err)
+	}
+	if err := mkdirAllInRoot(root, "a/b/c", 0o755); err != nil {
+		t.Fatalf("Expected idempotent mkdir to succeed, got: %v", err)
+	}
+
+	// Existing regular file in path fails
+	if err := os.WriteFile(filepath.Join(tmpDir, "file_blocker"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("Failed to create blocker file: %v", err)
+	}
+	if err := mkdirAllInRoot(root, "file_blocker/sub", 0o755); err == nil {
+		t.Error("Expected error when path component is a regular file")
+	}
+
+	// Pre-existing symlink pointing outside root fails
+	t.Run("pre-existing symlink", func(t *testing.T) {
+		if err := os.Symlink(outsideDir, filepath.Join(tmpDir, "sym_escape")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("skipping symlink test on Windows: %v", err)
+			}
+			t.Fatalf("Failed to create symlink: %v", err)
+		}
+		if err := mkdirAllInRoot(root, "sym_escape/sub", 0o755); err == nil {
+			t.Error("Expected error when path component is a symlink")
+		}
+	})
+
+	// Non-ErrExist error (e.g. parent traversal rejected by os.Root)
+	if err := mkdirAllInRoot(root, "../outside", 0o755); err == nil {
+		t.Error("Expected error for invalid path outside root")
+	}
+}
+
+func TestExtractTarGz_ValidAndMetadata(t *testing.T) {
+	backup := &s3Backup{}
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, "out")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatalf("Failed to create targetDir: %v", err)
+	}
+
+	wantModTime := time.Date(2023, 6, 15, 12, 30, 0, 0, time.UTC)
+	archiveData := buildTarGzBytes(t, []tarTestEntry{
+		{
+			header: &tar.Header{
+				Name:     "album/",
+				Typeflag: tar.TypeDir,
+				Mode:     0o755,
+			},
+		},
+		{
+			header: &tar.Header{
+				Name:     "album/photo.jpg",
+				Typeflag: tar.TypeReg,
+				Mode:     0o4750, // setuid bit must be stripped -> 0o750
+				ModTime:  wantModTime,
+			},
+			body: []byte("image-bytes"),
+		},
+		{
+			header: &tar.Header{
+				Name:     "album/sub/default_mode.txt",
+				Typeflag: tar.TypeReg,
+				Mode:     0, // zero mode must default to 0o644
+			},
+			body: []byte("hello"),
+		},
+		{
+			header: &tar.Header{
+				Name:     "top_level.txt",
+				Typeflag: tar.TypeReg,
+				Mode:     0o600,
+			},
+			body: []byte("top"),
+		},
+	})
+	archivePath := writeTarGzFile(t, tmpDir, "valid.tar.gz", archiveData)
+
+	if err := backup.extractTarGz(archivePath, targetDir); err != nil {
+		t.Fatalf("extractTarGz failed: %v", err)
+	}
+
+	// Verify content, masked mode, and restored ModTime
+	photoPath := filepath.Join(targetDir, "album", "photo.jpg")
+	gotBytes, err := os.ReadFile(photoPath)
+	if err != nil || string(gotBytes) != "image-bytes" {
+		t.Fatalf("Unexpected photo content: %q, err=%v", string(gotBytes), err)
+	}
+	info, err := os.Stat(photoPath)
+	if err != nil {
+		t.Fatalf("Failed to stat photo.jpg: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if info.Mode().Perm() != 0o750 {
+			t.Errorf("Expected mode 0750, got %o", info.Mode().Perm())
+		}
+		if info.Mode()&os.ModeSetuid != 0 {
+			t.Errorf("Expected setuid bit to be stripped, got mode %v", info.Mode())
+		}
+	}
+	if !info.ModTime().UTC().Equal(wantModTime) {
+		t.Errorf("Expected ModTime %v, got %v", wantModTime, info.ModTime().UTC())
+	}
+
+	// Verify zero mode defaulted to 0o644
+	defaultPath := filepath.Join(targetDir, "album", "sub", "default_mode.txt")
+	defInfo, err := os.Stat(defaultPath)
+	if err != nil {
+		t.Fatalf("Failed to stat default_mode.txt: %v", err)
+	}
+	if runtime.GOOS != "windows" && defInfo.Mode().Perm() != 0o644 {
+		t.Errorf("Expected default mode 0644, got %o", defInfo.Mode().Perm())
+	}
+
+	// Verify top-level file with 0o600
+	topInfo, err := os.Stat(filepath.Join(targetDir, "top_level.txt"))
+	if err != nil {
+		t.Fatalf("Failed to stat top_level.txt: %v", err)
+	}
+	if runtime.GOOS != "windows" && topInfo.Mode().Perm() != 0o600 {
+		t.Errorf("Expected mode 0600, got %o", topInfo.Mode().Perm())
+	}
+}
+
+func TestExtractTarGz_RejectsUnsafeEntries(t *testing.T) {
+	backup := &s3Backup{}
+
+	tests := []struct {
+		name    string
+		entries []tarTestEntry
+	}{
+		{
+			name: "tar-slip parent traversal",
+			entries: []tarTestEntry{
+				{
+					header: &tar.Header{Name: "../escaped.txt", Typeflag: tar.TypeReg, Mode: 0o644},
+					body:   []byte("pwned"),
+				},
+			},
+		},
+		{
+			name: "absolute path",
+			entries: []tarTestEntry{
+				{
+					header: &tar.Header{Name: "/tmp/escaped.txt", Typeflag: tar.TypeReg, Mode: 0o644},
+					body:   []byte("pwned"),
+				},
+			},
+		},
+		{
+			name: "backslash path",
+			entries: []tarTestEntry{
+				{
+					header: &tar.Header{Name: `dir\escaped.txt`, Typeflag: tar.TypeReg, Mode: 0o644},
+					body:   []byte("pwned"),
+				},
+			},
+		},
+		{
+			name: "symlink entry",
+			entries: []tarTestEntry{
+				{
+					header: &tar.Header{Name: "album/link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+				},
+			},
+		},
+		{
+			name: "hard link entry",
+			entries: []tarTestEntry{
+				{
+					header: &tar.Header{Name: "album/hardlink", Typeflag: tar.TypeLink, Linkname: "/etc/passwd"},
+				},
+			},
+		},
+		{
+			name: "unsupported FIFO entry",
+			entries: []tarTestEntry{
+				{
+					header: &tar.Header{Name: "album/pipe", Typeflag: tar.TypeFifo, Mode: 0o644},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			targetDir := filepath.Join(tmpDir, "out")
+			if err := os.MkdirAll(targetDir, 0o755); err != nil {
+				t.Fatalf("Failed to create targetDir: %v", err)
+			}
+
+			archiveData := buildTarGzBytes(t, tt.entries)
+			archivePath := writeTarGzFile(t, tmpDir, "evil.tar.gz", archiveData)
+
+			if err := backup.extractTarGz(archivePath, targetDir); err == nil {
+				t.Errorf("Expected error for %s, got nil", tt.name)
+			}
+			if _, err := os.Stat(filepath.Join(tmpDir, "escaped.txt")); !os.IsNotExist(err) {
+				t.Error("Escape file must not be created outside targetDir")
+			}
+		})
+	}
+
+	t.Run("pre-existing symlink escape inside targetDir", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		outsideDir := t.TempDir()
+		targetDir := filepath.Join(tmpDir, "out")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatalf("Failed to create targetDir: %v", err)
+		}
+
+		// Symlink directory pointing outside targetDir
+		if err := os.Symlink(outsideDir, filepath.Join(targetDir, "album")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("Skipping symlink test on Windows without privileges: %v", err)
+			}
+			t.Fatalf("Failed to create symlink: %v", err)
+		}
+
+		archiveData := buildTarGzBytes(t, []tarTestEntry{
+			{
+				header: &tar.Header{Name: "album/escaped.txt", Typeflag: tar.TypeReg, Mode: 0o644},
+				body:   []byte("pwned"),
+			},
+		})
+		archivePath := writeTarGzFile(t, tmpDir, "sym.tar.gz", archiveData)
+
+		if err := backup.extractTarGz(archivePath, targetDir); err == nil {
+			t.Fatal("Expected error when extracting through pre-existing symlink")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "escaped.txt")); !os.IsNotExist(err) {
+			t.Error("File must not be written through symlink outside targetDir")
+		}
+	})
+
+	t.Run("pre-existing file symlink inside targetDir", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		outsideFile := filepath.Join(t.TempDir(), "victim.txt")
+		if err := os.WriteFile(outsideFile, []byte("original"), 0o644); err != nil {
+			t.Fatalf("Failed to create outsideFile: %v", err)
+		}
+		targetDir := filepath.Join(tmpDir, "out")
+		if err := os.MkdirAll(filepath.Join(targetDir, "album"), 0o755); err != nil {
+			t.Fatalf("Failed to create targetDir: %v", err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(targetDir, "album", "target.txt")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("Skipping symlink test on Windows without privileges: %v", err)
+			}
+			t.Fatalf("Failed to create symlink: %v", err)
+		}
+
+		archiveData := buildTarGzBytes(t, []tarTestEntry{
+			{
+				header: &tar.Header{Name: "album/target.txt", Typeflag: tar.TypeReg, Mode: 0o644},
+				body:   []byte("overwritten"),
+			},
+		})
+		archivePath := writeTarGzFile(t, tmpDir, "symfile.tar.gz", archiveData)
+
+		if err := backup.extractTarGz(archivePath, targetDir); err == nil {
+			t.Fatal("Expected error when overwriting pre-existing symlink")
+		}
+		got, err := os.ReadFile(outsideFile)
+		if err != nil || string(got) != "original" {
+			t.Errorf("Outside file was modified: %q, err=%v", string(got), err)
+		}
+	})
+}
+
+func TestExtractTarGz_TrailingGzipCorruption(t *testing.T) {
+	backup := &s3Backup{}
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, "out")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatalf("Failed to create targetDir: %v", err)
+	}
+
+	archiveData := buildTarGzBytes(t, []tarTestEntry{
+		{
+			header: &tar.Header{Name: "album/", Typeflag: tar.TypeDir, Mode: 0o755},
+		},
+		{
+			header: &tar.Header{Name: "album/photo.jpg", Typeflag: tar.TypeReg, Mode: 0o644},
+			body:   []byte("valid payload bytes"),
+		},
+	})
+
+	// Flip a byte in the trailing 8-byte gzip CRC32/ISIZE footer
+	corrupted := append([]byte(nil), archiveData...)
+	corrupted[len(corrupted)-5] ^= 0xff
+
+	archivePath := writeTarGzFile(t, tmpDir, "corrupt_crc.tar.gz", corrupted)
+	err := backup.extractTarGz(archivePath, targetDir)
+	if err == nil {
+		t.Fatal("Expected error for corrupted trailing gzip CRC32/ISIZE, got nil")
+	}
+	if !errors.Is(err, gzip.ErrChecksum) {
+		t.Errorf("Expected gzip.ErrChecksum, got: %v", err)
+	}
+}
+
+func TestExtractTarGz_ErrorPaths(t *testing.T) {
+	backup := &s3Backup{}
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, "out")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatalf("Failed to create targetDir: %v", err)
+	}
+
+	// Missing archive file
+	if err := backup.extractTarGz(filepath.Join(tmpDir, "missing.tar.gz"), targetDir); err == nil {
+		t.Error("Expected error for missing archive file")
+	}
+
+	// Not a gzip file
+	notGzip := writeTarGzFile(t, tmpDir, "plain.tar.gz", []byte("not gzip data"))
+	if err := backup.extractTarGz(notGzip, targetDir); err == nil {
+		t.Error("Expected error for non-gzip file")
+	}
+
+	// Non-existent targetDir fails os.OpenRoot
+	validData := buildTarGzBytes(t, []tarTestEntry{
+		{header: &tar.Header{Name: "dir/", Typeflag: tar.TypeDir, Mode: 0o755}},
+	})
+	validArchive := writeTarGzFile(t, tmpDir, "valid.tar.gz", validData)
+	if err := backup.extractTarGz(validArchive, filepath.Join(tmpDir, "does-not-exist")); err == nil {
+		t.Error("Expected error for non-existent targetDir")
+	}
+
+	// Corrupt tar header inside valid gzip stream
+	var corruptTarBuf bytes.Buffer
+	gzw := gzip.NewWriter(&corruptTarBuf)
+	_, _ = gzw.Write(bytes.Repeat([]byte("X"), 512))
+	_ = gzw.Close()
+	corruptTarPath := writeTarGzFile(t, tmpDir, "corrupt_tar.tar.gz", corruptTarBuf.Bytes())
+	if err := backup.extractTarGz(corruptTarPath, targetDir); err == nil {
+		t.Error("Expected error for corrupt tar header")
+	}
+
+	// Truncated file payload inside valid gzip stream (io.Copy error)
+	var truncBuf bytes.Buffer
+	gzw2 := gzip.NewWriter(&truncBuf)
+	tw2 := tar.NewWriter(gzw2)
+	_ = tw2.WriteHeader(&tar.Header{Name: "trunc/file.bin", Typeflag: tar.TypeReg, Mode: 0o644, Size: 100})
+	_, _ = tw2.Write([]byte("short"))
+	// Close gzip directly without finishing the remaining 95 bytes of the tar entry
+	_ = gzw2.Close()
+	truncPath := writeTarGzFile(t, tmpDir, "trunc.tar.gz", truncBuf.Bytes())
+	outTrunc := filepath.Join(tmpDir, "out_trunc")
+	_ = os.MkdirAll(outTrunc, 0o755)
+	if err := backup.extractTarGz(truncPath, outTrunc); err == nil {
+		t.Error("Expected error for truncated tar entry payload")
+	}
+
+	// Directory entry colliding with existing regular file (mkdirAllInRoot error on TypeDir)
+	dirCollideData := buildTarGzBytes(t, []tarTestEntry{
+		{header: &tar.Header{Name: "item", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("f")},
+		{header: &tar.Header{Name: "item/", Typeflag: tar.TypeDir, Mode: 0o755}},
+	})
+	dirCollidePath := writeTarGzFile(t, tmpDir, "dir_collide.tar.gz", dirCollideData)
+	outDirCollide := filepath.Join(tmpDir, "out_dir_collide")
+	_ = os.MkdirAll(outDirCollide, 0o755)
+	if err := backup.extractTarGz(dirCollidePath, outDirCollide); err == nil {
+		t.Error("Expected error when tar directory entry collides with regular file")
+	}
+
+	// Regular file entry whose parent is a regular file (mkdirAllInRoot error on TypeReg)
+	fileParentCollideData := buildTarGzBytes(t, []tarTestEntry{
+		{header: &tar.Header{Name: "item", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("f")},
+		{header: &tar.Header{Name: "item/child.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("c")},
+	})
+	fileParentCollidePath := writeTarGzFile(t, tmpDir, "file_parent_collide.tar.gz", fileParentCollideData)
+	outFileParent := filepath.Join(tmpDir, "out_file_parent")
+	_ = os.MkdirAll(outFileParent, 0o755)
+	if err := backup.extractTarGz(fileParentCollidePath, outFileParent); err == nil {
+		t.Error("Expected error when regular file parent is a regular file")
+	}
+
+	// Valid PAX global extended header must be skipped cleanly
+	paxArchiveData := buildTarGzBytes(t, []tarTestEntry{
+		{
+			header: &tar.Header{
+				Name:       "pax_global_header",
+				Typeflag:   tar.TypeXGlobalHeader,
+				PAXRecords: map[string]string{"comment": "git-archive"},
+			},
+		},
+		{
+			header: &tar.Header{Name: "pax_dir/", Typeflag: tar.TypeDir, Mode: 0o755},
+		},
+		{
+			header: &tar.Header{Name: "pax_dir/ok.txt", Typeflag: tar.TypeReg, Mode: 0o644},
+			body:   []byte("pax-ok"),
+		},
+	})
+	paxPath := writeTarGzFile(t, tmpDir, "pax.tar.gz", paxArchiveData)
+	outPax := filepath.Join(tmpDir, "out_pax")
+	_ = os.MkdirAll(outPax, 0o755)
+	if err := backup.extractTarGz(paxPath, outPax); err != nil {
+		t.Fatalf("Expected PAX global header archive to extract cleanly, got: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(outPax, "pax_dir", "ok.txt")); err != nil || string(got) != "pax-ok" {
+		t.Errorf("Unexpected PAX extracted content: %q, err=%v", string(got), err)
+	}
+
+	// Duplicate regular file entries must fail with os.ErrExist via os.O_EXCL
+	dupData := buildTarGzBytes(t, []tarTestEntry{
+		{header: &tar.Header{Name: "dup/file.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("first")},
+		{header: &tar.Header{Name: "dup/file.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("second")},
+	})
+	dupPath := writeTarGzFile(t, tmpDir, "dup.tar.gz", dupData)
+	outDup := filepath.Join(tmpDir, "out_dup")
+	_ = os.MkdirAll(outDup, 0o755)
+	if err := backup.extractTarGz(dupPath, outDup); !errors.Is(err, os.ErrExist) {
+		t.Errorf("Expected os.ErrExist for duplicate tar entries, got: %v", err)
+	}
+
+	// Concatenated second gzip stream after archive EOF must be rejected
+	concatData := append(append([]byte(nil), validData...), validData...)
+	concatPath := writeTarGzFile(t, tmpDir, "concat.tar.gz", concatData)
+	outConcat := filepath.Join(tmpDir, "out_concat")
+	_ = os.MkdirAll(outConcat, 0o755)
+	if err := backup.extractTarGz(concatPath, outConcat); err == nil {
+		t.Error("Expected error for concatenated trailing gzip member")
 	}
 }

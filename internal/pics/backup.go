@@ -2,6 +2,7 @@ package pics
 
 import (
 	"archive/tar"
+	"bufio"
 	"compress/gzip"
 	"context"
 	"crypto/md5"
@@ -882,7 +883,56 @@ func (b *s3Backup) extractDirNameFromKey(key string) string {
 	return name
 }
 
-// extractTarGz extracts a tar.gz archive to a target directory
+// validateTarEntryName validates a tar header name and returns a clean relative path.
+func validateTarEntryName(name string) (string, error) {
+	if name == "" || strings.ContainsAny(name, "\\\x00") || strings.HasPrefix(name, "/") || filepath.IsAbs(name) {
+		return "", fmt.Errorf("unsafe tar entry name: %q", name)
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("tar entry name contains path traversal: %q", name)
+		}
+	}
+	clean := filepath.Clean(name)
+	if clean == "." || !filepath.IsLocal(clean) {
+		return "", fmt.Errorf("tar entry name is not a local path: %q", name)
+	}
+	return clean, nil
+}
+
+// mkdirAllInRoot creates dir and any missing parent directories confined inside root.
+func mkdirAllInRoot(root *os.Root, dir string, perm os.FileMode) error {
+	if dir == "" || dir == "." {
+		return nil
+	}
+	current := ""
+	for _, part := range strings.Split(filepath.ToSlash(dir), "/") {
+		if current == "" {
+			current = part
+		} else {
+			current = filepath.Join(current, part)
+		}
+		err := root.Mkdir(current, perm)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		info, statErr := root.Lstat(current)
+		if statErr != nil {
+			return statErr
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("path %q exists and is not a directory", current)
+		}
+	}
+	return nil
+}
+
+// extractTarGz extracts a tar.gz archive safely confined inside targetDir.
+// Callers must pass a private staging directory so os.Chtimes (used for Go 1.24
+// compatibility before (*os.Root).Chtimes) cannot race with concurrent writers.
 func (b *s3Backup) extractTarGz(archivePath, targetDir string) error {
 	file, err := os.Open(archivePath)
 	if err != nil {
@@ -890,11 +940,19 @@ func (b *s3Backup) extractTarGz(archivePath, targetDir string) error {
 	}
 	defer file.Close()
 
-	gzReader, err := gzip.NewReader(file)
+	bufReader := bufio.NewReader(file)
+	gzReader, err := gzip.NewReader(bufReader)
 	if err != nil {
 		return err
 	}
 	defer gzReader.Close()
+	gzReader.Multistream(false)
+
+	root, err := os.OpenRoot(targetDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	tarReader := tar.NewReader(gzReader)
 
@@ -907,34 +965,71 @@ func (b *s3Backup) extractTarGz(archivePath, targetDir string) error {
 			return err
 		}
 
-		targetPath := filepath.Join(targetDir, header.Name)
+		// Skip PAX global extended headers surfaced by archive/tar.
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
+
+		relPath, err := validateTarEntryName(header.Name)
+		if err != nil {
+			return err
+		}
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, 0755); err != nil {
+			if err := mkdirAllInRoot(root, relPath, 0o755); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+			if err := mkdirAllInRoot(root, filepath.Dir(relPath), 0o755); err != nil {
 				return err
 			}
 
-			outFile, err := os.Create(targetPath)
+			fileMode := os.FileMode(header.Mode) & os.ModePerm
+			if fileMode == 0 {
+				fileMode = 0o644
+			}
+
+			outFile, err := root.OpenFile(relPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, fileMode)
 			if err != nil {
 				return err
 			}
 			if _, err := io.Copy(outFile, tarReader); err != nil {
-				outFile.Close()
+				_ = outFile.Close()
 				return err
 			}
-			outFile.Close()
-
-			// Restore file permissions
-			if err := os.Chmod(targetPath, os.FileMode(header.Mode)); err != nil {
+			if err := outFile.Chmod(fileMode); err != nil {
+				_ = outFile.Close()
 				return err
 			}
+			if err := outFile.Close(); err != nil {
+				return err
+			}
+			if !header.ModTime.IsZero() {
+				if err := os.Chtimes(filepath.Join(targetDir, relPath), header.ModTime, header.ModTime); err != nil {
+					return err
+				}
+			}
+		case tar.TypeSymlink, tar.TypeLink:
+			return fmt.Errorf("tar archive contains disallowed link entry: %q", header.Name)
+		default:
+			return fmt.Errorf("tar archive contains unsupported entry type %q for %q", header.Typeflag, header.Name)
 		}
+	}
+
+	// Drain remaining gzip bytes and close to verify trailing CRC32/ISIZE checksums.
+	if _, err := io.Copy(io.Discard, gzReader); err != nil {
+		return fmt.Errorf("corrupt gzip stream: %w", err)
+	}
+	if err := gzReader.Close(); err != nil {
+		return fmt.Errorf("failed to close gzip reader: %w", err)
+	}
+	// Reject trailing garbage or concatenated gzip members after the archive stream.
+	if _, err := bufReader.ReadByte(); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("corrupt gzip stream: unexpected trailing data after archive")
+		}
+		return fmt.Errorf("failed to verify end of gzip stream: %w", err)
 	}
 
 	return nil
