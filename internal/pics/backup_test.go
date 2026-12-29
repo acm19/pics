@@ -1755,3 +1755,62 @@ func TestS3Backup_VerifyRemoteObjectHash(t *testing.T) {
 		}
 	})
 }
+
+func TestComputeMultipartPartSize(t *testing.T) {
+	t.Run("uses default part size when preferred is zero", func(t *testing.T) {
+		got, err := computeMultipartPartSize(200*1024*1024, 0)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if got != defaultMultipartPartSize {
+			t.Errorf("Expected %d, got %d", defaultMultipartPartSize, got)
+		}
+	})
+
+	t.Run("scales part size up for archives exceeding 10000 default parts", func(t *testing.T) {
+		// 1 TiB archive exceeds 10,000 * 64 MiB (~640 GiB) and must scale part size up.
+		oneTiB := int64(1024) * 1024 * 1024 * 1024
+		got, err := computeMultipartPartSize(oneTiB, defaultMultipartPartSize)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if got <= defaultMultipartPartSize {
+			t.Errorf("Expected part size > %d, got %d", defaultMultipartPartSize, got)
+		}
+		if (oneTiB+got-1)/got > maxMultipartParts {
+			t.Errorf("Part count exceeds %d for part size %d", maxMultipartParts, got)
+		}
+	})
+
+	t.Run("accepts exact 5 TiB S3 maximum object size", func(t *testing.T) {
+		got, err := computeMultipartPartSize(maxS3ObjectSize, defaultMultipartPartSize)
+		if err != nil {
+			t.Fatalf("Expected 5 TiB to succeed, got: %v", err)
+		}
+		if (maxS3ObjectSize+got-1)/got > maxMultipartParts {
+			t.Errorf("Part count exceeds %d", maxMultipartParts)
+		}
+	})
+
+	t.Run("rejects archive larger than 5 TiB", func(t *testing.T) {
+		if _, err := computeMultipartPartSize(maxS3ObjectSize+1, defaultMultipartPartSize); err == nil {
+			t.Error("Expected error for archive > 5 TiB")
+		}
+	})
+
+	t.Run("rejects preferred part size above 5 GiB", func(t *testing.T) {
+		if _, err := computeMultipartPartSize(1024, maxMultipartPartSize+1); err == nil {
+			t.Error("Expected error for preferred part size > 5 GiB")
+		}
+	})
+
+	t.Run("effective defaults on zero-value s3Backup", func(t *testing.T) {
+		b := &s3Backup{}
+		if b.effectiveMultipartThreshold() != defaultMultipartThreshold {
+			t.Errorf("Unexpected default threshold: %d", b.effectiveMultipartThreshold())
+		}
+		if b.effectiveMultipartPartSize() != defaultMultipartPartSize {
+			t.Errorf("Unexpected default part size: %d", b.effectiveMultipartPartSize())
+		}
+	})
+}

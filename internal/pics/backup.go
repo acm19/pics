@@ -33,6 +33,16 @@ const (
 	tempDirPrefix        = "pics_tmp_*"
 	tempRestoreDirPrefix = "pics_restore_*"
 	metadataSHA256Key    = "pics-sha256"
+
+	// Switch from single-shot PutObject (5 GiB hard AWS limit) to multipart
+	// upload above 100 MiB, using 64 MiB parts by default and scaling up
+	// dynamically to stay within AWS's 10,000-part / 5 TiB limits.
+	defaultMultipartThreshold int64 = 100 * 1024 * 1024
+	defaultMultipartPartSize  int64 = 64 * 1024 * 1024
+	maxMultipartPartSize      int64 = 5 * 1024 * 1024 * 1024
+	maxMultipartParts         int64 = 10000
+	maxS3ObjectSize           int64 = 5 * 1024 * 1024 * 1024 * 1024
+	multipartAbortTimeout           = 30 * time.Second
 )
 
 // S3ClientInterface defines the S3 operations we use
@@ -43,6 +53,10 @@ type S3ClientInterface interface {
 	HeadObject(ctx context.Context, params *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 	RestoreObject(ctx context.Context, params *s3.RestoreObjectInput, optFns ...func(*s3.Options)) (*s3.RestoreObjectOutput, error)
+	CreateMultipartUpload(ctx context.Context, params *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error)
+	UploadPart(ctx context.Context, params *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error)
+	CompleteMultipartUpload(ctx context.Context, params *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error)
+	AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
 }
 
 // Backup defines the interface for backing up and restoring directories
@@ -57,8 +71,10 @@ type Backup interface {
 
 // s3Backup implements the Backup interface for AWS S3
 type s3Backup struct {
-	client     S3ClientInterface
-	extensions Extensions
+	client             S3ClientInterface
+	extensions         Extensions
+	multipartThreshold int64
+	multipartPartSize  int64
 }
 
 // NewS3Backup creates a new S3 Backup instance
@@ -572,13 +588,51 @@ func (b *s3Backup) createTarGz(sourceDir, targetFile string) error {
 	})
 }
 
-// uploadToS3 uploads a file to S3 directly into Glacier Deep Archive storage class
+func (b *s3Backup) effectiveMultipartThreshold() int64 {
+	if b.multipartThreshold > 0 {
+		return b.multipartThreshold
+	}
+	return defaultMultipartThreshold
+}
+
+func (b *s3Backup) effectiveMultipartPartSize() int64 {
+	if b.multipartPartSize > 0 {
+		return b.multipartPartSize
+	}
+	return defaultMultipartPartSize
+}
+
+// computeMultipartPartSize chooses a part size that keeps part count within AWS S3's 10,000-part limit.
+func computeMultipartPartSize(fileSize, preferredPartSize int64) (int64, error) {
+	if fileSize > maxS3ObjectSize {
+		return 0, fmt.Errorf("archive size %d bytes exceeds S3 maximum object size of %d bytes", fileSize, maxS3ObjectSize)
+	}
+	partSize := preferredPartSize
+	if partSize <= 0 {
+		partSize = defaultMultipartPartSize
+	}
+	minForLimit := (fileSize + maxMultipartParts - 1) / maxMultipartParts
+	if minForLimit > partSize {
+		partSize = minForLimit
+	}
+	if partSize > maxMultipartPartSize {
+		return 0, fmt.Errorf("computed multipart part size %d exceeds S3 maximum of %d bytes", partSize, maxMultipartPartSize)
+	}
+	return partSize, nil
+}
+
+// uploadToS3 uploads a file to S3 directly into Glacier Deep Archive storage class,
+// switching automatically to multipart upload above the configured threshold.
 func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string, checksums archiveChecksums) error {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+
+	if checksums.size > b.effectiveMultipartThreshold() {
+		return b.uploadMultipartToS3(ctx, file, checksums.size, bucket, key, checksums)
+	}
 
 	_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:            aws.String(bucket),
@@ -593,6 +647,111 @@ func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string,
 	})
 
 	return err
+}
+
+func (b *s3Backup) uploadMultipartToS3(ctx context.Context, file *os.File, fileSize int64, bucket, key string, checksums archiveChecksums) error {
+	if fileSize <= 0 {
+		return fmt.Errorf("cannot initiate multipart upload for empty archive")
+	}
+
+	partSize, err := computeMultipartPartSize(fileSize, b.effectiveMultipartPartSize())
+	if err != nil {
+		return err
+	}
+
+	createOut, err := b.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket:            aws.String(bucket),
+		Key:               aws.String(key),
+		StorageClass:      types.StorageClassDeepArchive,
+		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+		Metadata: map[string]string{
+			metadataSHA256Key: checksums.sha256Hex,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initiate multipart upload: %w", err)
+	}
+	if createOut == nil || createOut.UploadId == nil || *createOut.UploadId == "" {
+		return fmt.Errorf("S3 CreateMultipartUpload returned an empty upload ID")
+	}
+	uploadID := *createOut.UploadId
+
+	abortUpload := func() {
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), multipartAbortTimeout)
+		defer cancel()
+		if _, abortErr := b.client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+			Bucket:   aws.String(bucket),
+			Key:      aws.String(key),
+			UploadId: aws.String(uploadID),
+		}); abortErr != nil {
+			logger.Warn("Failed to abort incomplete multipart upload", "bucket", bucket, "key", key, "upload_id", uploadID, "error", abortErr)
+		}
+	}
+
+	var completedParts []types.CompletedPart
+	var partNumber int32 = 1
+
+	// Stream each part via io.NewSectionReader instead of buffering full parts
+	// in memory, keeping worker RAM bounded while remaining rewindable on retry.
+	for offset := int64(0); offset < fileSize; offset += partSize {
+		if err := ctx.Err(); err != nil {
+			abortUpload()
+			return err
+		}
+
+		chunkSize := min(partSize, fileSize-offset)
+		partHash := sha256.New()
+		written, hashErr := io.Copy(partHash, io.NewSectionReader(file, offset, chunkSize))
+		if hashErr != nil {
+			abortUpload()
+			return fmt.Errorf("failed to hash archive part %d: %w", partNumber, hashErr)
+		}
+		if written != chunkSize {
+			abortUpload()
+			return fmt.Errorf("archive truncated while hashing part %d: expected %d bytes, got %d", partNumber, chunkSize, written)
+		}
+		partSHA256 := base64.StdEncoding.EncodeToString(partHash.Sum(nil))
+
+		partOut, uploadErr := b.client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:            aws.String(bucket),
+			Key:               aws.String(key),
+			UploadId:          aws.String(uploadID),
+			PartNumber:        aws.Int32(partNumber),
+			Body:              io.NewSectionReader(file, offset, chunkSize),
+			ContentLength:     aws.Int64(chunkSize),
+			ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+			ChecksumSHA256:    aws.String(partSHA256),
+		})
+		if uploadErr != nil {
+			abortUpload()
+			return fmt.Errorf("failed to upload part %d: %w", partNumber, uploadErr)
+		}
+		if partOut == nil || partOut.ETag == nil || *partOut.ETag == "" {
+			abortUpload()
+			return fmt.Errorf("S3 UploadPart %d returned an empty ETag", partNumber)
+		}
+
+		completedParts = append(completedParts, types.CompletedPart{
+			PartNumber:     aws.Int32(partNumber),
+			ETag:           partOut.ETag,
+			ChecksumSHA256: aws.String(partSHA256),
+		})
+		partNumber++
+	}
+
+	if _, err := b.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String(bucket),
+		Key:      aws.String(key),
+		UploadId: aws.String(uploadID),
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: completedParts,
+		},
+	}); err != nil {
+		abortUpload()
+		return fmt.Errorf("failed to complete multipart upload: %w", err)
+	}
+
+	return nil
 }
 
 type archiveState int

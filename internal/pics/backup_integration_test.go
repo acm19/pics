@@ -28,9 +28,28 @@ import (
 var testCtx = context.Background()
 
 // InMemoryS3Client is an in-memory S3 implementation for integration testing
+type uploadedPart struct {
+	data           []byte
+	md5            [16]byte
+	etag           string
+	checksumSHA256 string
+}
+
+type inMemoryMultipartUpload struct {
+	bucket       string
+	key          string
+	storageClass types.ObjectStorageClass
+	metadata     map[string]string
+	parts        map[int32]uploadedPart
+}
+
 type InMemoryS3Client struct {
-	mu      sync.RWMutex
-	buckets map[string]map[string]*s3Object
+	mu                sync.RWMutex
+	buckets           map[string]map[string]*s3Object
+	uploads           map[string]*inMemoryMultipartUpload
+	nextUploadSeq     int
+	completedUploads  int
+	abortedUploads    int
 }
 
 type s3Object struct {
@@ -49,6 +68,7 @@ type s3Object struct {
 func NewInMemoryS3Client() *InMemoryS3Client {
 	return &InMemoryS3Client{
 		buckets: make(map[string]map[string]*s3Object),
+		uploads: make(map[string]*inMemoryMultipartUpload),
 	}
 }
 
@@ -777,13 +797,20 @@ func TestBackup_RestoreChecksArchiveStatus(t *testing.T) {
 
 type faultInjectingS3Client struct {
 	*InMemoryS3Client
-	listErr    error
-	headErr    error
-	restoreErr error
-	getErr     error
-	getBodyErr error
-	onGet      func(key string)
-	nilKeyObj  bool
+	listErr              error
+	headErr              error
+	restoreErr           error
+	getErr               error
+	getBodyErr           error
+	onGet                func(key string)
+	nilKeyObj            bool
+	createMultipartErr   error
+	emptyUploadID        bool
+	uploadPartErrOnPart  int32
+	uploadPartErr        error
+	emptyPartETag        bool
+	completeMultipartErr error
+	abortMultipartErr    error
 }
 
 type failingReader struct {
@@ -835,6 +862,40 @@ func (f *faultInjectingS3Client) RestoreObject(ctx context.Context, params *s3.R
 		return nil, f.restoreErr
 	}
 	return f.InMemoryS3Client.RestoreObject(ctx, params, optFns...)
+}
+
+func (f *faultInjectingS3Client) CreateMultipartUpload(ctx context.Context, params *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+	if f.createMultipartErr != nil {
+		return nil, f.createMultipartErr
+	}
+	if f.emptyUploadID {
+		return &s3.CreateMultipartUploadOutput{}, nil
+	}
+	return f.InMemoryS3Client.CreateMultipartUpload(ctx, params, optFns...)
+}
+
+func (f *faultInjectingS3Client) UploadPart(ctx context.Context, params *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error) {
+	if f.uploadPartErr != nil && (f.uploadPartErrOnPart == 0 || (params.PartNumber != nil && *params.PartNumber == f.uploadPartErrOnPart)) {
+		return nil, f.uploadPartErr
+	}
+	if f.emptyPartETag {
+		return &s3.UploadPartOutput{}, nil
+	}
+	return f.InMemoryS3Client.UploadPart(ctx, params, optFns...)
+}
+
+func (f *faultInjectingS3Client) CompleteMultipartUpload(ctx context.Context, params *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
+	if f.completeMultipartErr != nil {
+		return nil, f.completeMultipartErr
+	}
+	return f.InMemoryS3Client.CompleteMultipartUpload(ctx, params, optFns...)
+}
+
+func (f *faultInjectingS3Client) AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+	if f.abortMultipartErr != nil {
+		return nil, f.abortMultipartErr
+	}
+	return f.InMemoryS3Client.AbortMultipartUpload(ctx, params, optFns...)
 }
 
 func TestBackup_RestoreArchiveCheckErrorPaths(t *testing.T) {
@@ -1465,6 +1526,472 @@ func TestBackup_Deduplication_SHA256AndLegacyETag(t *testing.T) {
 					t.Fatalf("Expected unverifiable ETag error for %s, got: %v", tc.name, err)
 				}
 			})
+		}
+	})
+}
+
+// CreateMultipartUpload starts an in-memory multipart upload.
+func (c *InMemoryS3Client) CreateMultipartUpload(ctx context.Context, params *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+	if params.Bucket == nil || params.Key == nil {
+		return nil, fmt.Errorf("bucket and key are required")
+	}
+	metadata := make(map[string]string, len(params.Metadata))
+	for k, v := range params.Metadata {
+		metadata[strings.ToLower(k)] = v
+	}
+	storageClass := types.ObjectStorageClassStandard
+	if params.StorageClass != "" {
+		storageClass = types.ObjectStorageClass(params.StorageClass)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nextUploadSeq++
+	uploadID := fmt.Sprintf("upload-%d", c.nextUploadSeq)
+	c.uploads[uploadID] = &inMemoryMultipartUpload{
+		bucket:       *params.Bucket,
+		key:          *params.Key,
+		storageClass: storageClass,
+		metadata:     metadata,
+		parts:        make(map[int32]uploadedPart),
+	}
+	return &s3.CreateMultipartUploadOutput{UploadId: &uploadID}, nil
+}
+
+// UploadPart stores a part of an in-memory multipart upload and validates per-part SHA-256.
+func (c *InMemoryS3Client) UploadPart(ctx context.Context, params *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error) {
+	if params.UploadId == nil || params.PartNumber == nil {
+		return nil, fmt.Errorf("upload ID and part number are required")
+	}
+	data, err := io.ReadAll(params.Body)
+	if err != nil {
+		return nil, err
+	}
+	var partChecksum string
+	if params.ChecksumSHA256 != nil && *params.ChecksumSHA256 != "" {
+		sum := sha256.Sum256(data)
+		actual := base64.StdEncoding.EncodeToString(sum[:])
+		if actual != *params.ChecksumSHA256 {
+			return nil, fmt.Errorf("BadDigest: part %d SHA-256 mismatch", *params.PartNumber)
+		}
+		partChecksum = actual
+	}
+	partMD5 := md5.Sum(data)
+	etag := hex.EncodeToString(partMD5[:])
+	quotedETag := fmt.Sprintf("%q", etag)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	u, ok := c.uploads[*params.UploadId]
+	if !ok {
+		return nil, fmt.Errorf("NoSuchUpload: %s", *params.UploadId)
+	}
+	u.parts[*params.PartNumber] = uploadedPart{
+		data:           data,
+		md5:            partMD5,
+		etag:           quotedETag,
+		checksumSHA256: partChecksum,
+	}
+	return &s3.UploadPartOutput{ETag: &quotedETag}, nil
+}
+
+// CompleteMultipartUpload assembles uploaded parts and generates an S3-style multipart ETag.
+func (c *InMemoryS3Client) CompleteMultipartUpload(ctx context.Context, params *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
+	if params.UploadId == nil || params.MultipartUpload == nil {
+		return nil, fmt.Errorf("upload ID and multipart parts are required")
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	u, ok := c.uploads[*params.UploadId]
+	if !ok {
+		return nil, fmt.Errorf("NoSuchUpload: %s", *params.UploadId)
+	}
+
+	if len(params.MultipartUpload.Parts) == 0 {
+		return nil, fmt.Errorf("MalformedXML: multipart upload requires at least one part")
+	}
+
+	var combined bytes.Buffer
+	md5Concat := md5.New()
+	var prevPartNumber int32
+	for _, cp := range params.MultipartUpload.Parts {
+		if cp.PartNumber == nil {
+			return nil, fmt.Errorf("missing part number")
+		}
+		if *cp.PartNumber <= prevPartNumber {
+			return nil, fmt.Errorf("InvalidPartOrder: part %d must follow part %d", *cp.PartNumber, prevPartNumber)
+		}
+		prevPartNumber = *cp.PartNumber
+		part, exists := u.parts[*cp.PartNumber]
+		if !exists {
+			return nil, fmt.Errorf("InvalidPart: part %d not found", *cp.PartNumber)
+		}
+		if cp.ETag == nil || *cp.ETag != part.etag {
+			return nil, fmt.Errorf("InvalidPart: part %d ETag mismatch", *cp.PartNumber)
+		}
+		if part.checksumSHA256 != "" && (cp.ChecksumSHA256 == nil || *cp.ChecksumSHA256 != part.checksumSHA256) {
+			return nil, fmt.Errorf("InvalidPart: part %d ChecksumSHA256 mismatch", *cp.PartNumber)
+		}
+		combined.Write(part.data)
+		_, _ = md5Concat.Write(part.md5[:])
+	}
+
+	multipartETag := fmt.Sprintf("%s-%d", hex.EncodeToString(md5Concat.Sum(nil)), len(params.MultipartUpload.Parts))
+	if c.buckets[u.bucket] == nil {
+		c.buckets[u.bucket] = make(map[string]*s3Object)
+	}
+	c.buckets[u.bucket][u.key] = &s3Object{
+		data:         combined.Bytes(),
+		etag:         multipartETag,
+		storageClass: u.storageClass,
+		metadata:     u.metadata,
+	}
+	delete(c.uploads, *params.UploadId)
+	c.completedUploads++
+
+	quoted := fmt.Sprintf("%q", multipartETag)
+	return &s3.CompleteMultipartUploadOutput{ETag: &quoted}, nil
+}
+
+// AbortMultipartUpload removes an in-flight multipart upload.
+func (c *InMemoryS3Client) AbortMultipartUpload(ctx context.Context, params *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+	if params.UploadId == nil {
+		return nil, fmt.Errorf("upload ID is required")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.uploads, *params.UploadId)
+	c.abortedUploads++
+	return &s3.AbortMultipartUploadOutput{}, nil
+}
+
+func TestBackup_MultipartUpload_RoundTripAndDeduplication(t *testing.T) {
+	const bucket = "test-bucket"
+	const dirName = "2024 07 July 20 holiday"
+	const key = "2024 07 July 20 holiday (1 images, 0 videos, 0 live videos).tar.gz"
+
+	client := NewInMemoryS3Client()
+	backup := &s3Backup{
+		client:             client,
+		extensions:         NewExtensions(),
+		multipartThreshold: 1024, // 1 KiB threshold to force multipart in unit test
+		multipartPartSize:  1024, // 1 KiB parts to exercise multiple parts + short final part
+	}
+
+	tmpDir := t.TempDir()
+	sourceDir := filepath.Join(tmpDir, "source")
+	testDir := filepath.Join(sourceDir, dirName)
+	if err := os.MkdirAll(testDir, 0o755); err != nil {
+		t.Fatalf("Failed to create test directory: %v", err)
+	}
+
+	// Write incompressible deterministic bytes so the gzipped archive exceeds 4 KiB (4+ parts).
+	payload := make([]byte, 4096)
+	var state uint64 = 0x9e3779b97f4a7c15
+	for i := range payload {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		payload[i] = byte(state)
+	}
+	photoPath := filepath.Join(testDir, "big.jpg")
+	if err := os.WriteFile(photoPath, payload, 0o644); err != nil {
+		t.Fatalf("Failed to write photo: %v", err)
+	}
+
+	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+		t.Fatalf("Multipart backup failed: %v", err)
+	}
+
+	if client.completedUploads != 1 {
+		t.Fatalf("Expected 1 completed multipart upload, got %d", client.completedUploads)
+	}
+	if len(client.uploads) != 0 {
+		t.Fatalf("Expected 0 active uploads remaining, got %d", len(client.uploads))
+	}
+
+	head, err := client.HeadObject(testCtx, &s3.HeadObjectInput{Bucket: stringPtr(bucket), Key: stringPtr(key)})
+	if err != nil {
+		t.Fatalf("HeadObject failed: %v", err)
+	}
+	if head.StorageClass != types.StorageClassDeepArchive {
+		t.Errorf("Expected DEEP_ARCHIVE storage class, got %q", head.StorageClass)
+	}
+	if head.ETag == nil || !strings.Contains(*head.ETag, "-") {
+		t.Errorf("Expected multipart ETag with part count suffix, got %v", head.ETag)
+	}
+	if head.Metadata[metadataSHA256Key] == "" {
+		t.Error("Expected pics-sha256 metadata on multipart object")
+	}
+
+	// Re-running backup must skip cleanly via pics-sha256 despite the multipart ETag.
+	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+		t.Fatalf("Second backup against multipart object failed: %v", err)
+	}
+	if client.completedUploads != 1 {
+		t.Errorf("Expected deduplication skip without a second multipart upload, got %d", client.completedUploads)
+	}
+
+	// Mark object thawed and restore to verify byte-for-byte archive integrity.
+	futureExpiry := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC1123)
+	client.SetRestoreHeader(bucket, key, fmt.Sprintf(`ongoing-request="false", expiry-date="%s"`, futureExpiry))
+	restoreDir := filepath.Join(tmpDir, "restored")
+	if err := os.MkdirAll(restoreDir, 0o755); err != nil {
+		t.Fatalf("Failed to create restore dir: %v", err)
+	}
+	if err := backup.RestoreDirectories(testCtx, bucket, restoreDir, RestoreFilter{}, 1, nil); err != nil {
+		t.Fatalf("RestoreDirectories failed: %v", err)
+	}
+	restoredBytes, err := os.ReadFile(filepath.Join(restoreDir, dirName, "big.jpg"))
+	if err != nil {
+		t.Fatalf("Failed to read restored file: %v", err)
+	}
+	if !bytes.Equal(restoredBytes, payload) {
+		t.Error("Restored multipart archive content does not match original payload")
+	}
+
+	// Verify exact multiple of part size exits cleanly on io.EOF without uploading an empty trailing part.
+	exactPath := filepath.Join(tmpDir, "exact.tar.gz")
+	exactBytes := bytes.Repeat([]byte("Z"), 2048)
+	if err := os.WriteFile(exactPath, exactBytes, 0o644); err != nil {
+		t.Fatalf("Failed to write exact-multiple file: %v", err)
+	}
+	exactChecksums, err := backup.calculateArchiveChecksums(exactPath)
+	if err != nil {
+		t.Fatalf("calculateArchiveChecksums failed: %v", err)
+	}
+	if err := backup.uploadToS3(testCtx, exactPath, bucket, "exact.tar.gz", exactChecksums); err != nil {
+		t.Fatalf("Exact-multiple multipart upload failed: %v", err)
+	}
+	exactHead, err := client.HeadObject(testCtx, &s3.HeadObjectInput{Bucket: stringPtr(bucket), Key: stringPtr("exact.tar.gz")})
+	if err != nil {
+		t.Fatalf("HeadObject exact.tar.gz failed: %v", err)
+	}
+	if exactHead.ETag == nil || !strings.HasSuffix(*exactHead.ETag, `-2"`) {
+		t.Errorf("Expected 2-part ETag for 2048-byte file with 1024-byte parts, got %v", exactHead.ETag)
+	}
+}
+
+func TestBackup_MultipartUpload_ErrorAndAbortPaths(t *testing.T) {
+	const bucket = "test-bucket"
+	const dirName = "2024 08 August 01 trip"
+
+	makeSource := func(t *testing.T) string {
+		t.Helper()
+		sourceDir := filepath.Join(t.TempDir(), "source")
+		testDir := filepath.Join(sourceDir, dirName)
+		if err := os.MkdirAll(testDir, 0o755); err != nil {
+			t.Fatalf("Failed to create test directory: %v", err)
+		}
+		payload := make([]byte, 4096)
+		var state uint64 = 0x123456789abcdef0
+		for i := range payload {
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			payload[i] = byte(state)
+		}
+		if err := os.WriteFile(filepath.Join(testDir, "big.jpg"), payload, 0o644); err != nil {
+			t.Fatalf("Failed to write photo: %v", err)
+		}
+		return sourceDir
+	}
+
+	t.Run("CreateMultipartUpload error propagates", func(t *testing.T) {
+		base := NewInMemoryS3Client()
+		client := &faultInjectingS3Client{InMemoryS3Client: base, createMultipartErr: errors.New("access denied")}
+		backup := &s3Backup{client: client, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+		err := backup.BackupDirectories(testCtx, makeSource(t), bucket, 1, nil)
+		if err == nil || !strings.Contains(err.Error(), "initiate multipart upload") {
+			t.Fatalf("Expected create multipart error, got: %v", err)
+		}
+	})
+
+	t.Run("empty upload ID fails closed", func(t *testing.T) {
+		base := NewInMemoryS3Client()
+		client := &faultInjectingS3Client{InMemoryS3Client: base, emptyUploadID: true}
+		backup := &s3Backup{client: client, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+		err := backup.BackupDirectories(testCtx, makeSource(t), bucket, 1, nil)
+		if err == nil || !strings.Contains(err.Error(), "empty upload ID") {
+			t.Fatalf("Expected empty upload ID error, got: %v", err)
+		}
+	})
+
+	t.Run("UploadPart error aborts multipart upload", func(t *testing.T) {
+		base := NewInMemoryS3Client()
+		client := &faultInjectingS3Client{
+			InMemoryS3Client:    base,
+			uploadPartErrOnPart: 2,
+			uploadPartErr:       errors.New("transient part failure"),
+		}
+		backup := &s3Backup{client: client, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+		err := backup.BackupDirectories(testCtx, makeSource(t), bucket, 1, nil)
+		if err == nil || !strings.Contains(err.Error(), "upload part 2") {
+			t.Fatalf("Expected upload part 2 error, got: %v", err)
+		}
+		if base.abortedUploads != 1 || len(base.uploads) != 0 {
+			t.Errorf("Expected 1 aborted upload and 0 remaining, got aborted=%d remaining=%d", base.abortedUploads, len(base.uploads))
+		}
+	})
+
+	t.Run("empty part ETag aborts multipart upload", func(t *testing.T) {
+		base := NewInMemoryS3Client()
+		client := &faultInjectingS3Client{InMemoryS3Client: base, emptyPartETag: true}
+		backup := &s3Backup{client: client, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+		err := backup.BackupDirectories(testCtx, makeSource(t), bucket, 1, nil)
+		if err == nil || !strings.Contains(err.Error(), "empty ETag") {
+			t.Fatalf("Expected empty part ETag error, got: %v", err)
+		}
+		if base.abortedUploads != 1 {
+			t.Errorf("Expected upload to be aborted, got aborted=%d", base.abortedUploads)
+		}
+	})
+
+	t.Run("CompleteMultipartUpload error aborts multipart upload and tolerates abort error", func(t *testing.T) {
+		base := NewInMemoryS3Client()
+		client := &faultInjectingS3Client{
+			InMemoryS3Client:     base,
+			completeMultipartErr: errors.New("complete failed"),
+			abortMultipartErr:    errors.New("abort also failed"),
+		}
+		backup := &s3Backup{client: client, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+		err := backup.BackupDirectories(testCtx, makeSource(t), bucket, 1, nil)
+		if err == nil || !strings.Contains(err.Error(), "complete multipart upload") {
+			t.Fatalf("Expected complete multipart error, got: %v", err)
+		}
+	})
+
+	t.Run("context cancellation during part loop aborts upload cleanly", func(t *testing.T) {
+		base := NewInMemoryS3Client()
+		ctx, cancel := context.WithCancel(context.Background())
+		backup := &s3Backup{client: base, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+
+		// Write a temporary archive file and invoke uploadMultipartToS3 with a pre-cancelled context
+		// after CreateMultipartUpload succeeds via a wrapper that cancels after initiation.
+		archivePath := filepath.Join(t.TempDir(), "test.tar.gz")
+		if err := os.WriteFile(archivePath, bytes.Repeat([]byte("a"), 3000), 0o644); err != nil {
+			t.Fatalf("Failed to write archive: %v", err)
+		}
+		cs, err := backup.calculateArchiveChecksums(archivePath)
+		if err != nil {
+			t.Fatalf("calculateArchiveChecksums failed: %v", err)
+		}
+		cancelClient := &cancelAfterCreateS3Client{InMemoryS3Client: base, cancel: cancel}
+		backup.client = cancelClient
+
+		err = backup.uploadToS3(ctx, archivePath, bucket, "cancelled.tar.gz", cs)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Expected context.Canceled, got: %v", err)
+		}
+		if base.abortedUploads != 1 || len(base.uploads) != 0 {
+			t.Errorf("Expected cancelled upload to be aborted via WithoutCancel, got aborted=%d remaining=%d", base.abortedUploads, len(base.uploads))
+		}
+	})
+}
+
+type cancelAfterCreateS3Client struct {
+	*InMemoryS3Client
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterCreateS3Client) CreateMultipartUpload(ctx context.Context, params *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+	out, err := c.InMemoryS3Client.CreateMultipartUpload(ctx, params, optFns...)
+	c.cancel()
+	return out, err
+}
+
+func TestBackup_MultipartUpload_ConcurrentWorkersAndGuardPaths(t *testing.T) {
+	const bucket = "test-bucket"
+
+	t.Run("concurrent multipart backup of multiple directories under race detector", func(t *testing.T) {
+		client := NewInMemoryS3Client()
+		backup := &s3Backup{
+			client:             client,
+			extensions:         NewExtensions(),
+			multipartThreshold: 1024,
+			multipartPartSize:  1024,
+		}
+
+		sourceDir := filepath.Join(t.TempDir(), "source")
+		dirs := []string{
+			"2024 01 January 01 alpha",
+			"2024 02 February 02 beta",
+			"2024 03 March 03 gamma",
+			"2024 04 April 04 delta",
+		}
+		for idx, d := range dirs {
+			p := filepath.Join(sourceDir, d)
+			if err := os.MkdirAll(p, 0o755); err != nil {
+				t.Fatalf("Failed to create dir %s: %v", d, err)
+			}
+			payload := make([]byte, 3072)
+			state := uint64(0xdeadbeef + idx + 1)
+			for i := range payload {
+				state ^= state << 13
+				state ^= state >> 7
+				state ^= state << 17
+				payload[i] = byte(state)
+			}
+			if err := os.WriteFile(filepath.Join(p, "photo.jpg"), payload, 0o644); err != nil {
+				t.Fatalf("Failed to write photo in %s: %v", d, err)
+			}
+		}
+
+		if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 3, nil); err != nil {
+			t.Fatalf("Concurrent multipart backup failed: %v", err)
+		}
+		if client.completedUploads != len(dirs) || len(client.uploads) != 0 {
+			t.Fatalf("Expected %d completed uploads and 0 active, got completed=%d active=%d", len(dirs), client.completedUploads, len(client.uploads))
+		}
+
+		// Second run skips all 4 multipart archives cleanly via pics-sha256.
+		if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 3, nil); err != nil {
+			t.Fatalf("Second concurrent backup failed: %v", err)
+		}
+		if client.completedUploads != len(dirs) {
+			t.Errorf("Expected no re-uploads on deduplicated second run, got %d", client.completedUploads)
+		}
+	})
+
+	t.Run("rejects empty archive before creating multipart upload", func(t *testing.T) {
+		client := NewInMemoryS3Client()
+		backup := &s3Backup{client: client, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+		f, err := os.Create(filepath.Join(t.TempDir(), "empty.tar.gz"))
+		if err != nil {
+			t.Fatalf("Failed to create empty file: %v", err)
+		}
+		defer f.Close()
+
+		err = backup.uploadMultipartToS3(testCtx, f, 0, bucket, "empty.tar.gz", archiveChecksums{})
+		if err == nil || !strings.Contains(err.Error(), "empty archive") {
+			t.Fatalf("Expected empty archive error, got: %v", err)
+		}
+		if len(client.uploads) != 0 || client.abortedUploads != 0 {
+			t.Errorf("Expected CreateMultipartUpload not to be called for empty file")
+		}
+	})
+
+	t.Run("aborts multipart upload if file is truncated after checksum calculation", func(t *testing.T) {
+		client := NewInMemoryS3Client()
+		backup := &s3Backup{client: client, extensions: NewExtensions(), multipartThreshold: 1024, multipartPartSize: 1024}
+		archivePath := filepath.Join(t.TempDir(), "truncated.tar.gz")
+		if err := os.WriteFile(archivePath, bytes.Repeat([]byte("x"), 500), 0o644); err != nil {
+			t.Fatalf("Failed to write file: %v", err)
+		}
+		f, err := os.Open(archivePath)
+		if err != nil {
+			t.Fatalf("Failed to open file: %v", err)
+		}
+		defer f.Close()
+
+		// Claim fileSize=2048 even though the file on disk is only 500 bytes.
+		err = backup.uploadMultipartToS3(testCtx, f, 2048, bucket, "truncated.tar.gz", archiveChecksums{size: 2048, sha256Hex: "abcd"})
+		if err == nil || !strings.Contains(err.Error(), "archive truncated") {
+			t.Fatalf("Expected archive truncated error, got: %v", err)
+		}
+		if client.abortedUploads != 1 || len(client.uploads) != 0 {
+			t.Errorf("Expected truncated upload to be aborted cleanly, got aborted=%d active=%d", client.abortedUploads, len(client.uploads))
 		}
 	})
 }
