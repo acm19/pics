@@ -1,8 +1,11 @@
 package pics
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -752,5 +755,55 @@ func TestMediaParser_Parse_ValidatesOverlappingDirectories(t *testing.T) {
 	}
 	if err := p.Parse(nestedDir, sourceDir, testParseOptions); err == nil {
 		t.Error("Expected error when sourceDir is nested inside targetDir")
+	}
+}
+
+func TestMediaParser_CopyAndCompressFiles_MultipleErrorsNoDeadlock(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir := createSubdir(t, tmpDir, "source")
+	missingTarget := filepath.Join(tmpDir, "missing-target")
+
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+	filenames := []string{"img1.jpg", "img2.jpg", "img3.jpg", "img4.jpg", "img5.jpg"}
+	for _, name := range filenames {
+		createMediaFile(t, sourceDir, name, testDate)
+	}
+
+	p := &mediaParser{
+		compressor: NewImageCompressorWithPath(""),
+		extensions: NewExtensions(),
+		stats:      NewFileStats(),
+	}
+
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprintf("concurrency_%d", concurrency), func(t *testing.T) {
+			opts := ParseOptions{
+				CompressJPEGs:  false,
+				MaxConcurrency: concurrency, // Deliberately smaller than error count to catch deadlocks and race on errsMu
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				done <- p.copyAndCompressFiles(sourceDir, missingTarget, opts)
+			}()
+
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("Expected errors when destination directory does not exist, got nil")
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("Expected joined error to wrap os.ErrNotExist, got: %v", err)
+				}
+				errText := err.Error()
+				for _, name := range filenames {
+					if !strings.Contains(errText, name) {
+						t.Errorf("Expected joined error to mention %q, got: %s", name, errText)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("copyAndCompressFiles deadlocked when copy errors exceeded worker count")
+			}
+		})
 	}
 }
