@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -30,6 +32,7 @@ import (
 const (
 	tempDirPrefix        = "pics_tmp_*"
 	tempRestoreDirPrefix = "pics_restore_*"
+	metadataSHA256Key    = "pics-sha256"
 )
 
 // S3ClientInterface defines the S3 operations we use
@@ -340,39 +343,31 @@ func (b *s3Backup) backupDirectory(ctx context.Context, sourceDir, dirName, buck
 		return fmt.Errorf("failed to create tar.gz: %w", err)
 	}
 
-	// Calculate MD5 hash of the archive
-	localHash, err := b.calculateMD5(archivePath)
+	// Calculate archive checksums in a single streaming pass.
+	checksums, err := b.calculateArchiveChecksums(archivePath)
 	if err != nil {
-		return fmt.Errorf("failed to calculate MD5: %w", err)
+		return fmt.Errorf("failed to calculate archive checksums: %w", err)
 	}
 
-	// Check if object already exists in S3 with same hash
+	// Check if object already exists in S3 with matching content.
 	headOutput, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(s3Key),
 	})
 
 	if err == nil {
-		// Object exists, check if hash matches
-		remoteETag := b.extractETag(headOutput.ETag)
-		if remoteETag == "" {
-			return fmt.Errorf("S3 object exists but ETag is missing")
+		if err := b.verifyRemoteObjectHash(s3Key, checksums, headOutput); err != nil {
+			return err
 		}
-
-		if remoteETag == localHash {
-			logger.Info("Object already exists in S3 with matching hash, skipping", "directory", dirName, "key", s3Key, "hash", localHash)
-			return nil
-		}
-
-		// Hash mismatch - fail with clear error
-		return fmt.Errorf("hash mismatch for '%s': S3 object exists with different content (local: %s, remote: %s). Manual intervention required", s3Key, localHash, remoteETag)
+		logger.Info("Object already exists in S3 with matching hash, skipping", "directory", dirName, "key", s3Key, "sha256", checksums.sha256Hex)
+		return nil
 	} else if !isNotFoundError(err) {
 		return fmt.Errorf("failed to check S3 object existence: %w", err)
 	}
 
 	// Upload to S3
-	logger.Info("Uploading to S3", "directory", dirName, "bucket", bucket, "key", s3Key, "hash", localHash)
-	if err := b.uploadToS3(ctx, archivePath, bucket, s3Key); err != nil {
+	logger.Info("Uploading to S3", "directory", dirName, "bucket", bucket, "key", s3Key, "sha256", checksums.sha256Hex)
+	if err := b.uploadToS3(ctx, archivePath, bucket, s3Key, checksums); err != nil {
 		return fmt.Errorf("failed to upload to S3: %w", err)
 	}
 
@@ -393,20 +388,90 @@ func (b *s3Backup) extractETag(etag *string) string {
 	return etagValue
 }
 
-// calculateMD5 calculates the MD5 hash of a file
-func (b *s3Backup) calculateMD5(filePath string) (string, error) {
+type archiveChecksums struct {
+	md5Hex       string
+	sha256Hex    string
+	sha256Base64 string
+	size         int64
+}
+
+// calculateArchiveChecksums computes SHA-256 and MD5 digests plus byte size in a single pass.
+func (b *s3Backup) calculateArchiveChecksums(filePath string) (archiveChecksums, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
-		return "", err
+		return archiveChecksums{}, err
 	}
 	defer file.Close()
 
-	hash := md5.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return "", err
+	md5Hash := md5.New()
+	sha256Hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(md5Hash, sha256Hash), file)
+	if err != nil {
+		return archiveChecksums{}, err
 	}
 
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	shaSum := sha256Hash.Sum(nil)
+	return archiveChecksums{
+		md5Hex:       hex.EncodeToString(md5Hash.Sum(nil)),
+		sha256Hex:    hex.EncodeToString(shaSum),
+		sha256Base64: base64.StdEncoding.EncodeToString(shaSum),
+		size:         n,
+	}, nil
+}
+
+// calculateMD5 calculates the MD5 hash of a file
+func (b *s3Backup) calculateMD5(filePath string) (string, error) {
+	checksums, err := b.calculateArchiveChecksums(filePath)
+	if err != nil {
+		return "", err
+	}
+	return checksums.md5Hex, nil
+}
+
+func extractMetadataValue(metadata map[string]string, targetKey string) string {
+	for k, v := range metadata {
+		if strings.EqualFold(k, targetKey) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func isPlainMD5ETag(etag string) bool {
+	if len(etag) != 32 || strings.Contains(etag, "-") {
+		return false
+	}
+	_, err := hex.DecodeString(etag)
+	return err == nil
+}
+
+func isKMSEncrypted(sse types.ServerSideEncryption) bool {
+	return sse == types.ServerSideEncryptionAwsKms || sse == types.ServerSideEncryptionAwsKmsDsse
+}
+
+// verifyRemoteObjectHash checks whether an existing S3 object matches local archive checksums.
+func (b *s3Backup) verifyRemoteObjectHash(s3Key string, local archiveChecksums, headOutput *s3.HeadObjectOutput) error {
+	// Prefer the whole-object SHA-256 stored in user metadata because it remains
+	// stable across multipart uploads and KMS-encrypted objects.
+	if remoteSHA256 := strings.ToLower(extractMetadataValue(headOutput.Metadata, metadataSHA256Key)); remoteSHA256 != "" {
+		if remoteSHA256 == local.sha256Hex {
+			return nil
+		}
+		return fmt.Errorf("hash mismatch for '%s': S3 object exists with different content (local sha256: %s, remote sha256: %s). Manual intervention required", s3Key, local.sha256Hex, remoteSHA256)
+	}
+
+	// Fall back to legacy ETag comparison only for single-part, non-KMS objects.
+	remoteETag := b.extractETag(headOutput.ETag)
+	if remoteETag == "" {
+		return fmt.Errorf("S3 object exists but ETag is missing")
+	}
+	if isKMSEncrypted(headOutput.ServerSideEncryption) || !isPlainMD5ETag(remoteETag) {
+		return fmt.Errorf("cannot verify existing S3 object '%s': missing %s metadata and ETag %q is not a plain single-part MD5 (multipart or KMS-encrypted object). Manual intervention required", s3Key, metadataSHA256Key, remoteETag)
+	}
+	if strings.EqualFold(remoteETag, local.md5Hex) {
+		return nil
+	}
+	return fmt.Errorf("hash mismatch for '%s': S3 object exists with different content (local: %s, remote: %s). Manual intervention required", s3Key, local.md5Hex, remoteETag)
 }
 
 // isNotFoundError checks if the error is a NotFound error
@@ -508,7 +573,7 @@ func (b *s3Backup) createTarGz(sourceDir, targetFile string) error {
 }
 
 // uploadToS3 uploads a file to S3 directly into Glacier Deep Archive storage class
-func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string) error {
+func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string, checksums archiveChecksums) error {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return err
@@ -516,10 +581,15 @@ func (b *s3Backup) uploadToS3(ctx context.Context, filePath, bucket, key string)
 	defer file.Close()
 
 	_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:       aws.String(bucket),
-		Key:          aws.String(key),
-		Body:         file,
-		StorageClass: types.StorageClassDeepArchive,
+		Bucket:            aws.String(bucket),
+		Key:               aws.String(key),
+		Body:              file,
+		StorageClass:      types.StorageClassDeepArchive,
+		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+		ChecksumSHA256:    aws.String(checksums.sha256Base64),
+		Metadata: map[string]string{
+			metadataSHA256Key: checksums.sha256Hex,
+		},
 	})
 
 	return err
