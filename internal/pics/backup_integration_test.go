@@ -1,17 +1,22 @@
 package pics
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -307,10 +312,11 @@ func (c *InMemoryS3Client) SetRestoreHeader(bucket, key, header string) {
 func (c *InMemoryS3Client) CompleteThawAll(bucket string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	expiry := time.Now().In(time.FixedZone("GMT", 0)).Add(24 * time.Hour).Format(time.RFC1123)
 	if bucketData, ok := c.buckets[bucket]; ok {
 		for _, obj := range bucketData {
 			if isArchivedStorageClass(obj.storageClass) {
-				obj.restoreHeader = `ongoing-request="false", expiry-date="Fri, 01 Jan 2027 00:00:00 GMT"`
+				obj.restoreHeader = fmt.Sprintf(`ongoing-request="false", expiry-date="%s"`, expiry)
 			}
 		}
 	}
@@ -737,7 +743,33 @@ type faultInjectingS3Client struct {
 	listErr    error
 	headErr    error
 	restoreErr error
+	getErr     error
+	getBodyErr error
+	onGet      func(key string)
 	nilKeyObj  bool
+}
+
+type failingReader struct {
+	err error
+}
+
+func (f failingReader) Read([]byte) (int, error) {
+	return 0, f.err
+}
+
+func (f *faultInjectingS3Client) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if f.onGet != nil && params.Key != nil {
+		f.onGet(*params.Key)
+	}
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	if f.getBodyErr != nil {
+		return &s3.GetObjectOutput{
+			Body: io.NopCloser(failingReader{err: f.getBodyErr}),
+		}, nil
+	}
+	return f.InMemoryS3Client.GetObject(ctx, params, optFns...)
 }
 
 func (f *faultInjectingS3Client) ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -860,6 +892,12 @@ func TestBackup_ThawDirectories(t *testing.T) {
 	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{RestoreDays: -1}, nil); err == nil {
 		t.Error("Expected error for negative RestoreDays")
 	}
+	if math.MaxInt > math.MaxInt32 {
+		overMax := int64(math.MaxInt32) + 1
+		if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{RestoreDays: int(overMax)}, nil); err == nil {
+			t.Error("Expected error for RestoreDays exceeding math.MaxInt32")
+		}
+	}
 	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{Tier: ThawTierExpedited}, nil); err == nil {
 		t.Error("Expected error for Expedited tier on DEEP_ARCHIVE object")
 	}
@@ -960,4 +998,281 @@ func TestBackup_ThawErrorPaths(t *testing.T) {
 		t.Error("Expected error from ThawDirectories when RestoreObject fails")
 	}
 	client.restoreErr = nil
+}
+
+func TestBackup_RestoreExpiredHeader(t *testing.T) {
+	client := NewInMemoryS3Client()
+	backup := &s3Backup{
+		client:     client,
+		extensions: NewExtensions(),
+	}
+
+	bucket := "test-bucket"
+	tmpDir := t.TempDir()
+	sourceDir := filepath.Join(tmpDir, "source")
+	targetDir := filepath.Join(tmpDir, "restored")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatalf("Failed to create targetDir: %v", err)
+	}
+
+	dir := filepath.Join(sourceDir, "2023 06 June 15 vacation")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("Failed to create source dir: %v", err)
+	}
+	createTempTestFile(t, dir, "photo.jpg")
+
+	if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+		t.Fatalf("BackupDirectories failed: %v", err)
+	}
+
+	key := "2023 06 June 15 vacation (1 images, 0 videos, 0 live videos).tar.gz"
+	expired := time.Now().In(time.FixedZone("GMT", 0)).Add(-1 * time.Hour).Format(time.RFC1123)
+	client.SetRestoreHeader(bucket, key, fmt.Sprintf(`ongoing-request="false", expiry-date="%s"`, expired))
+
+	// Restore must treat the expired object as archived
+	err := backup.RestoreDirectories(testCtx, bucket, targetDir, RestoreFilter{}, 1, nil)
+	if err == nil || !strings.Contains(err.Error(), "pics thaw") {
+		t.Fatalf("Expected error instructing to run 'pics thaw' for expired restore, got: %v", err)
+	}
+
+	// ThawDirectories must initiate a fresh restore request for the expired object
+	if err := backup.ThawDirectories(testCtx, bucket, ThawOptions{}, nil); err != nil {
+		t.Fatalf("ThawDirectories failed for expired object: %v", err)
+	}
+	tier, days := client.GetLastRestoreRequest(bucket, key)
+	if tier != types.TierBulk || days != 7 {
+		t.Errorf("Expected fresh Bulk/7d thaw request, got tier=%s days=%d", tier, days)
+	}
+}
+
+func TestBackup_RestoreObjectAtomicStagingAndErrors(t *testing.T) {
+	baseClient := NewInMemoryS3Client()
+	client := &faultInjectingS3Client{InMemoryS3Client: baseClient}
+	backup := &s3Backup{
+		client:     client,
+		extensions: NewExtensions(),
+	}
+
+	bucket := "test-bucket"
+	dirName := "2023 06 June 15 vacation"
+	key := dirName + " (1 images, 0 videos, 0 live videos).tar.gz"
+
+	putArchive := func(t *testing.T, data []byte) {
+		t.Helper()
+		_, err := baseClient.PutObject(testCtx, &s3.PutObjectInput{
+			Bucket: stringPtr(bucket),
+			Key:    stringPtr(key),
+			Body:   bytes.NewReader(data),
+		})
+		if err != nil {
+			t.Fatalf("Failed to put test object: %v", err)
+		}
+	}
+
+	t.Run("partial failure does not block subsequent retry", func(t *testing.T) {
+		targetDir := filepath.Join(t.TempDir(), "restored")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatalf("Failed to create targetDir: %v", err)
+		}
+
+		// Archive creates dirName/photo1.jpg then fails on disallowed symlink
+		badArchive := buildTarGzBytes(t, []tarTestEntry{
+			{header: &tar.Header{Name: dirName + "/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{header: &tar.Header{Name: dirName + "/photo1.jpg", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("img")},
+			{header: &tar.Header{Name: dirName + "/evil", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}},
+		})
+		putArchive(t, badArchive)
+
+		if err := backup.restoreObject(testCtx, bucket, targetDir, key); err == nil {
+			t.Fatal("Expected error for archive containing symlink")
+		}
+
+		// Neither targetPath nor any staging directory may remain
+		entries, err := os.ReadDir(targetDir)
+		if err != nil {
+			t.Fatalf("Failed to read targetDir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("Expected targetDir to be empty after failed restore, got %d entries", len(entries))
+		}
+
+		// Replace with valid archive and retry -> must succeed cleanly
+		goodArchive := buildTarGzBytes(t, []tarTestEntry{
+			{header: &tar.Header{Name: dirName + "/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{header: &tar.Header{Name: dirName + "/photo1.jpg", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("img")},
+		})
+		putArchive(t, goodArchive)
+
+		if err := backup.restoreObject(testCtx, bucket, targetDir, key); err != nil {
+			t.Fatalf("Retry after failed restore should succeed, got: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(targetDir, dirName, "photo1.jpg")); err != nil {
+			t.Errorf("Expected photo1.jpg to be restored on retry: %v", err)
+		}
+
+		// Restoring again when directory already exists returns error
+		err = backup.restoreObject(testCtx, bucket, targetDir, key)
+		if err == nil || !strings.Contains(err.Error(), "directory already exists") {
+			t.Errorf("Expected 'directory already exists' error, got: %v", err)
+		}
+	})
+
+	t.Run("invalid key and target validation errors", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := backup.restoreObject(testCtx, bucket, tmpDir, "../escape.tar.gz"); err == nil {
+			t.Error("Expected error for unsafe key")
+		}
+
+		// Non-existent targetDir fails upfront before downloading
+		if err := backup.restoreObject(testCtx, bucket, filepath.Join(tmpDir, "missing"), key); err == nil || !strings.Contains(err.Error(), "invalid target directory") {
+			t.Errorf("Expected invalid target directory error, got: %v", err)
+		}
+
+		// Regular file as targetDir fails upfront before downloading
+		regularFile := filepath.Join(tmpDir, "not_a_dir")
+		if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
+			t.Fatalf("Failed to create regularFile: %v", err)
+		}
+		err := backup.restoreObject(testCtx, bucket, regularFile, key)
+		if err == nil || !strings.Contains(err.Error(), "target path is not a directory") {
+			t.Errorf("Expected non-directory target error, got: %v", err)
+		}
+
+		// Dangling symlink at targetPath is detected upfront by os.Lstat
+		if runtime.GOOS != "windows" {
+			symlinkTargetDir := filepath.Join(tmpDir, "symlink_target")
+			if err := os.MkdirAll(symlinkTargetDir, 0o755); err != nil {
+				t.Fatalf("Failed to create symlinkTargetDir: %v", err)
+			}
+			if err := os.Symlink(filepath.Join(tmpDir, "dangling_dest"), filepath.Join(symlinkTargetDir, dirName)); err != nil {
+				t.Fatalf("Failed to create dangling symlink: %v", err)
+			}
+			err = backup.restoreObject(testCtx, bucket, symlinkTargetDir, key)
+			if err == nil || !strings.Contains(err.Error(), "directory already exists") {
+				t.Errorf("Expected directory already exists error for dangling symlink, got: %v", err)
+			}
+		}
+
+		// Unreadable targetDir triggers EACCES on os.Lstat(targetPath)
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			lockedDir := filepath.Join(tmpDir, "locked_dir")
+			if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+				t.Fatalf("Failed to create lockedDir: %v", err)
+			}
+			if err := os.Chmod(lockedDir, 0o000); err != nil {
+				t.Fatalf("Failed to chmod lockedDir: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+			err = backup.restoreObject(testCtx, bucket, lockedDir, key)
+			if err == nil || !strings.Contains(err.Error(), "failed to inspect target directory") {
+				t.Errorf("Expected stat inspection error, got: %v", err)
+			}
+		}
+	})
+
+	t.Run("download, body read, staging dir, missing/non-dir staged path, and rename errors", func(t *testing.T) {
+		goodArchive := buildTarGzBytes(t, []tarTestEntry{
+			{header: &tar.Header{Name: dirName + "/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{header: &tar.Header{Name: dirName + "/photo1.jpg", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("img")},
+		})
+		putArchive(t, goodArchive)
+
+		targetDir := filepath.Join(t.TempDir(), "restored")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatalf("Failed to create targetDir: %v", err)
+		}
+
+		// GetObject error
+		client.getErr = errors.New("network timeout")
+		if err := backup.restoreObject(testCtx, bucket, targetDir, key); err == nil {
+			t.Error("Expected error when GetObject fails")
+		}
+		client.getErr = nil
+
+		// Body read error during io.Copy
+		client.getBodyErr = errors.New("stream interrupted")
+		if err := backup.restoreObject(testCtx, bucket, targetDir, key); err == nil {
+			t.Error("Expected error when reading S3 object body fails")
+		}
+		client.getBodyErr = nil
+
+		// targetDir removed concurrently during download causes os.MkdirTemp for staging dir to fail
+		ephemeralTarget := filepath.Join(t.TempDir(), "ephemeral")
+		if err := os.MkdirAll(ephemeralTarget, 0o755); err != nil {
+			t.Fatalf("Failed to create ephemeralTarget: %v", err)
+		}
+		client.onGet = func(string) {
+			_ = os.RemoveAll(ephemeralTarget)
+		}
+		if err := backup.restoreObject(testCtx, bucket, ephemeralTarget, key); err == nil || !strings.Contains(err.Error(), "failed to create restore staging directory") {
+			t.Errorf("Expected error when staging directory creation fails, got: %v", err)
+		}
+		client.onGet = nil
+
+		// Archive missing expected dirName
+		wrongDirArchive := buildTarGzBytes(t, []tarTestEntry{
+			{header: &tar.Header{Name: "other-dir/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{header: &tar.Header{Name: "other-dir/photo1.jpg", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("img")},
+		})
+		putArchive(t, wrongDirArchive)
+		if err := backup.restoreObject(testCtx, bucket, targetDir, key); err == nil || !strings.Contains(err.Error(), "expected directory") {
+			t.Errorf("Expected missing expected directory error, got: %v", err)
+		}
+
+		// Archive where dirName is a regular file instead of directory
+		fileNotDirArchive := buildTarGzBytes(t, []tarTestEntry{
+			{header: &tar.Header{Name: dirName, Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("not a dir")},
+		})
+		putArchive(t, fileNotDirArchive)
+		if err := backup.restoreObject(testCtx, bucket, targetDir, key); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+			t.Errorf("Expected 'is not a directory' error, got: %v", err)
+		}
+
+		// Concurrent creation of non-empty targetPath during download causes os.Rename to fail
+		putArchive(t, goodArchive)
+		targetPath := filepath.Join(targetDir, dirName)
+		client.onGet = func(string) {
+			_ = os.MkdirAll(targetPath, 0o755)
+			_ = os.WriteFile(filepath.Join(targetPath, "existing.jpg"), []byte("x"), 0o644)
+		}
+		err := backup.restoreObject(testCtx, bucket, targetDir, key)
+		client.onGet = nil
+		if err == nil || !strings.Contains(err.Error(), "failed to move restored directory into place") {
+			t.Errorf("Expected rename failure error, got: %v", err)
+		}
+	})
+
+	t.Run("restore directory containing parentheses and RestoreDirectories targetDir validation", func(t *testing.T) {
+		parenDir := "2023 06 June 15 Rome (Day 1)"
+		parenKey := parenDir + " (10 images, 0 videos, 0 live videos).tar.gz"
+		parenArchive := buildTarGzBytes(t, []tarTestEntry{
+			{header: &tar.Header{Name: parenDir + "/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{header: &tar.Header{Name: parenDir + "/photo1.jpg", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("rome")},
+		})
+		_, err := client.PutObject(testCtx, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &parenKey,
+			Body:   bytes.NewReader(parenArchive),
+		})
+		if err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+
+		// RestoreDirectories rejects missing targetDir before downloading
+		missingDir := filepath.Join(t.TempDir(), "missing")
+		if err := backup.RestoreDirectories(testCtx, bucket, missingDir, RestoreFilter{}, 1, nil); err == nil || !strings.Contains(err.Error(), "invalid target directory") {
+			t.Errorf("Expected upfront targetDir error from RestoreDirectories, got: %v", err)
+		}
+
+		targetDir := filepath.Join(t.TempDir(), "restored_paren")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatalf("Failed to create targetDir: %v", err)
+		}
+		if err := backup.restoreObject(testCtx, bucket, targetDir, parenKey); err != nil {
+			t.Fatalf("Expected restore of parenthesised directory to succeed, got: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(targetDir, parenDir, "photo1.jpg")); err != nil {
+			t.Errorf("Expected restored photo in parenthesised directory: %v", err)
+		}
+	})
 }
