@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,7 +60,7 @@ func TestRunWorkerPool(t *testing.T) {
 	results := make([]int, 0)
 	var mu sync.Mutex
 
-	err := runWorkerPool(jobs, 2, func(job int) error {
+	err := runWorkerPool(context.Background(), jobs, 2, func(job int) error {
 		mu.Lock()
 		results = append(results, job*2)
 		mu.Unlock()
@@ -89,34 +90,173 @@ func TestRunWorkerPool(t *testing.T) {
 
 func TestRunWorkerPool_WithErrors(t *testing.T) {
 	jobs := []int{1, 2, 3, 4, 5}
+	errJob2 := errors.New("job 2 failed")
+	errJob4 := errors.New("job 4 failed")
 
-	err := runWorkerPool(jobs, 2, func(job int) error {
-		if job == 2 || job == 4 {
-			return fmt.Errorf("job %d failed", job)
+	err := runWorkerPool(context.Background(), jobs, 2, func(job int) error {
+		if job == 2 {
+			return errJob2
+		}
+		if job == 4 {
+			return errJob4
 		}
 		return nil
 	})
 
 	if err == nil {
-		t.Error("Expected error when jobs fail")
+		t.Fatal("Expected error when jobs fail")
 	}
 
-	// Should report that some jobs failed
-	if !strings.Contains(err.Error(), "failures") {
-		t.Errorf("Expected error message to mention failures, got: %v", err)
+	// Should report summary and wrap underlying errors via errors.Join
+	if !strings.Contains(err.Error(), "completed with 3 successes and 2 failures") {
+		t.Errorf("Expected error summary, got: %v", err)
+	}
+	if !errors.Is(err, errJob2) {
+		t.Errorf("Expected wrapped error to match errJob2, got: %v", err)
+	}
+	if !errors.Is(err, errJob4) {
+		t.Errorf("Expected wrapped error to match errJob4, got: %v", err)
 	}
 }
 
 func TestRunWorkerPool_EmptyJobs(t *testing.T) {
 	jobs := []int{}
 
-	err := runWorkerPool(jobs, 2, func(job int) error {
+	err := runWorkerPool(context.Background(), jobs, 2, func(job int) error {
 		return nil
 	})
 
 	if err != nil {
 		t.Errorf("Expected no error for empty jobs, got: %v", err)
 	}
+}
+
+func TestRunWorkerPool_InvalidConcurrency(t *testing.T) {
+	for _, concurrency := range []int{0, -1, -10} {
+		called := false
+		err := runWorkerPool(context.Background(), []int{1, 2}, concurrency, func(job int) error {
+			called = true
+			return nil
+		})
+		if err == nil {
+			t.Errorf("Expected error for maxConcurrent=%d, got nil", concurrency)
+		}
+		if called {
+			t.Errorf("Expected workerFunc not to be called for maxConcurrent=%d", concurrency)
+		}
+	}
+}
+
+func TestRunWorkerPool_ClampsWorkerCount(t *testing.T) {
+	t.Run("enforces maxConcurrent when jobs exceed limit", func(t *testing.T) {
+		jobs := []int{1, 2, 3, 4, 5, 6}
+		var active atomic.Int32
+		var maxObserved atomic.Int32
+
+		err := runWorkerPool(context.Background(), jobs, 2, func(job int) error {
+			cur := active.Add(1)
+			for {
+				prev := maxObserved.Load()
+				if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			active.Add(-1)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if maxObserved.Load() > 2 {
+			t.Errorf("Expected at most 2 concurrent workers, observed %d", maxObserved.Load())
+		}
+	})
+
+	t.Run("clamps spawned goroutines to job count", func(t *testing.T) {
+		jobs := []int{1, 2}
+		started := make(chan struct{}, len(jobs))
+		release := make(chan struct{})
+		beforeGoroutines := runtime.NumGoroutine()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runWorkerPool(context.Background(), jobs, 200, func(job int) error {
+				started <- struct{}{}
+				<-release
+				return nil
+			})
+		}()
+
+		for range len(jobs) {
+			<-started
+		}
+		duringGoroutines := runtime.NumGoroutine()
+		close(release)
+
+		if err := <-done; err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if delta := duringGoroutines - beforeGoroutines; delta > 20 {
+			t.Errorf("Expected worker pool to clamp goroutines to %d jobs, but goroutines grew by %d", len(jobs), delta)
+		}
+	})
+}
+
+func TestBackupAndRestore_RejectsNonPositiveConcurrencyUpfront(t *testing.T) {
+	// Nil S3 client proves validation rejects before any S3 network calls.
+	backup := &s3Backup{}
+	emptyDir := t.TempDir()
+
+	for _, concurrency := range []int{0, -1} {
+		if err := backup.BackupDirectories(context.Background(), emptyDir, "bucket", concurrency, nil); err == nil {
+			t.Errorf("BackupDirectories(maxConcurrent=%d) on empty dir: expected error, got nil", concurrency)
+		}
+		if err := backup.RestoreDirectories(context.Background(), "bucket", emptyDir, RestoreFilter{}, concurrency, nil); err == nil {
+			t.Errorf("RestoreDirectories(maxConcurrent=%d): expected error before S3 call, got nil", concurrency)
+		}
+	}
+}
+
+func TestRunWorkerPool_ContextCancelled(t *testing.T) {
+	t.Run("pre-cancelled context skips all jobs", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var ran atomic.Int32
+		err := runWorkerPool(ctx, []int{1, 2, 3, 4, 5}, 2, func(job int) error {
+			ran.Add(1)
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Expected context.Canceled error, got: %v", err)
+		}
+		if ran.Load() != 0 {
+			t.Errorf("Expected 0 jobs executed, got %d", ran.Load())
+		}
+		if count := strings.Count(err.Error(), context.Canceled.Error()); count != 1 {
+			t.Errorf("Expected concise single context.Canceled error, got %d occurrences: %v", count, err)
+		}
+	})
+
+	t.Run("cancellation mid-run skips remaining jobs", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var ran atomic.Int32
+		err := runWorkerPool(ctx, []int{1, 2, 3, 4}, 1, func(job int) error {
+			ran.Add(1)
+			cancel()
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Expected context.Canceled error, got: %v", err)
+		}
+		if ran.Load() != 1 {
+			t.Errorf("Expected only 1 job executed before cancellation, got %d", ran.Load())
+		}
+		if count := strings.Count(err.Error(), context.Canceled.Error()); count != 1 {
+			t.Errorf("Expected concise single context.Canceled error, got %d occurrences: %v", count, err)
+		}
+	})
 }
 
 func TestProgressReporter_MonotonicUnderConcurrency(t *testing.T) {
