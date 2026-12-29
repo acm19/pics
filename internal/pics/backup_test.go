@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
@@ -1671,4 +1672,86 @@ func TestRestore_UpfrontTargetDirAndDanglingSymlinkChecks(t *testing.T) {
 	if err := backup.restoreObject(context.Background(), "bucket", targetDir, "2024 01 January 01 (1 images, 0 videos).tar.gz"); err == nil || !strings.Contains(err.Error(), "directory already exists") {
 		t.Errorf("Expected directory already exists error for dangling symlink, got: %v", err)
 	}
+}
+
+func TestS3Backup_CalculateArchiveChecksums(t *testing.T) {
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "archive.tar.gz")
+	content := []byte("deterministic archive payload")
+	if err := os.WriteFile(filePath, content, 0o644); err != nil {
+		t.Fatalf("Failed to write archive file: %v", err)
+	}
+
+	backup := &s3Backup{}
+	cs, err := backup.calculateArchiveChecksums(filePath)
+	if err != nil {
+		t.Fatalf("calculateArchiveChecksums failed: %v", err)
+	}
+	if cs.size != int64(len(content)) {
+		t.Errorf("Expected size %d, got %d", len(content), cs.size)
+	}
+	if len(cs.md5Hex) != 32 {
+		t.Errorf("Expected 32-char MD5 hex, got %q", cs.md5Hex)
+	}
+	if len(cs.sha256Hex) != 64 {
+		t.Errorf("Expected 64-char SHA-256 hex, got %q", cs.sha256Hex)
+	}
+	if cs.sha256Base64 == "" {
+		t.Error("Expected non-empty base64 SHA-256 checksum")
+	}
+
+	if _, err := backup.calculateArchiveChecksums(filepath.Join(tmpDir, "missing.tar.gz")); err == nil {
+		t.Error("Expected error for missing file")
+	}
+}
+
+func TestS3Backup_VerifyRemoteObjectHash(t *testing.T) {
+	backup := &s3Backup{}
+	local := archiveChecksums{
+		md5Hex:    "0123456789abcdef0123456789abcdef",
+		sha256Hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+
+	t.Run("matches pics-sha256 metadata case-insensitively", func(t *testing.T) {
+		head := &s3.HeadObjectOutput{
+			Metadata: map[string]string{"Pics-SHA256": "  " + strings.ToUpper(local.sha256Hex) + "  "},
+			ETag:     stringPtr(`"not-even-md5-99"`),
+		}
+		if err := backup.verifyRemoteObjectHash("a.tar.gz", local, head); err != nil {
+			t.Errorf("Expected match via metadata, got: %v", err)
+		}
+	})
+
+	t.Run("rejects mismatched pics-sha256 metadata", func(t *testing.T) {
+		head := &s3.HeadObjectOutput{
+			Metadata: map[string]string{metadataSHA256Key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		}
+		err := backup.verifyRemoteObjectHash("a.tar.gz", local, head)
+		if err == nil || !strings.Contains(err.Error(), "hash mismatch") {
+			t.Errorf("Expected hash mismatch, got: %v", err)
+		}
+	})
+
+	t.Run("rejects missing ETag when metadata is absent", func(t *testing.T) {
+		head := &s3.HeadObjectOutput{}
+		err := backup.verifyRemoteObjectHash("a.tar.gz", local, head)
+		if err == nil || !strings.Contains(err.Error(), "ETag is missing") {
+			t.Errorf("Expected missing ETag error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects non-hex ETag when metadata is absent", func(t *testing.T) {
+		head := &s3.HeadObjectOutput{ETag: stringPtr(`"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"`)}
+		err := backup.verifyRemoteObjectHash("a.tar.gz", local, head)
+		if err == nil || !strings.Contains(err.Error(), "cannot verify existing S3 object") {
+			t.Errorf("Expected unverifiable ETag error, got: %v", err)
+		}
+	})
+
+	t.Run("accepts legacy plain MD5 ETag match", func(t *testing.T) {
+		head := &s3.HeadObjectOutput{ETag: stringPtr(`"` + strings.ToUpper(local.md5Hex) + `"`)}
+		if err := backup.verifyRemoteObjectHash("a.tar.gz", local, head); err != nil {
+			t.Errorf("Expected legacy MD5 match, got: %v", err)
+		}
+	})
 }

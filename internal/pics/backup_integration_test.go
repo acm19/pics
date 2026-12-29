@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -32,12 +34,15 @@ type InMemoryS3Client struct {
 }
 
 type s3Object struct {
-	data          []byte
-	etag          string
-	storageClass  types.ObjectStorageClass
-	restoreHeader string
-	lastTier      types.Tier
-	lastDays      int32
+	data                 []byte
+	etag                 string
+	storageClass         types.ObjectStorageClass
+	restoreHeader        string
+	lastTier             types.Tier
+	lastDays             int32
+	metadata             map[string]string
+	checksumSHA256       string
+	serverSideEncryption types.ServerSideEncryption
 }
 
 // NewInMemoryS3Client creates a new in-memory S3 client
@@ -62,9 +67,26 @@ func (c *InMemoryS3Client) PutObject(ctx context.Context, params *s3.PutObjectIn
 		return nil, err
 	}
 
+	// Verify ChecksumSHA256 if supplied, mirroring S3 server-side validation.
+	var checksumSHA256 string
+	if params.ChecksumSHA256 != nil && *params.ChecksumSHA256 != "" {
+		sum := sha256.Sum256(data)
+		actual := base64.StdEncoding.EncodeToString(sum[:])
+		if actual != *params.ChecksumSHA256 {
+			return nil, fmt.Errorf("BadDigest: SHA-256 checksum mismatch (got %s, expected %s)", actual, *params.ChecksumSHA256)
+		}
+		checksumSHA256 = actual
+	}
+
 	// Calculate ETag (MD5 hash)
 	hash := md5.Sum(data)
 	etag := hex.EncodeToString(hash[:])
+
+	// Copy and lowercase metadata keys to match S3 behaviour.
+	metadata := make(map[string]string, len(params.Metadata))
+	for k, v := range params.Metadata {
+		metadata[strings.ToLower(k)] = v
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -80,9 +102,11 @@ func (c *InMemoryS3Client) PutObject(ctx context.Context, params *s3.PutObjectIn
 		storageClass = types.ObjectStorageClass(params.StorageClass)
 	}
 	c.buckets[bucket][key] = &s3Object{
-		data:         data,
-		etag:         etag,
-		storageClass: storageClass,
+		data:           data,
+		etag:           etag,
+		storageClass:   storageClass,
+		metadata:       metadata,
+		checksumSHA256: checksumSHA256,
 	}
 
 	etagWithQuotes := fmt.Sprintf("\"%s\"", etag)
@@ -163,10 +187,23 @@ func (c *InMemoryS3Client) HeadObject(ctx context.Context, params *s3.HeadObject
 
 	contentLength := int64(len(obj.data))
 	etagWithQuotes := fmt.Sprintf("\"%s\"", obj.etag)
+	var metaCopy map[string]string
+	if len(obj.metadata) > 0 {
+		metaCopy = make(map[string]string, len(obj.metadata))
+		for k, v := range obj.metadata {
+			metaCopy[k] = v
+		}
+	}
 	out := &s3.HeadObjectOutput{
-		ContentLength: &contentLength,
-		ETag:          &etagWithQuotes,
-		StorageClass:  types.StorageClass(obj.storageClass),
+		ContentLength:        &contentLength,
+		ETag:                 &etagWithQuotes,
+		StorageClass:         types.StorageClass(obj.storageClass),
+		Metadata:             metaCopy,
+		ServerSideEncryption: obj.serverSideEncryption,
+	}
+	if obj.checksumSHA256 != "" {
+		cs := obj.checksumSHA256
+		out.ChecksumSHA256 = &cs
 	}
 	if obj.restoreHeader != "" {
 		restoreCopy := obj.restoreHeader
@@ -1273,6 +1310,161 @@ func TestBackup_RestoreObjectAtomicStagingAndErrors(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(targetDir, parenDir, "photo1.jpg")); err != nil {
 			t.Errorf("Expected restored photo in parenthesised directory: %v", err)
+		}
+	})
+}
+
+// SetObjectETag overrides the stored ETag for simulating multipart or KMS ETags in tests.
+func (c *InMemoryS3Client) SetObjectETag(bucket, key, etag string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b, ok := c.buckets[bucket]; ok {
+		if obj, ok := b[key]; ok {
+			obj.etag = etag
+		}
+	}
+}
+
+// SetObjectMetadata replaces an object's user metadata in tests.
+func (c *InMemoryS3Client) SetObjectMetadata(bucket, key string, metadata map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b, ok := c.buckets[bucket]; ok {
+		if obj, ok := b[key]; ok {
+			obj.metadata = metadata
+		}
+	}
+}
+
+// SetServerSideEncryption sets an object's SSE algorithm in tests.
+func (c *InMemoryS3Client) SetServerSideEncryption(bucket, key string, sse types.ServerSideEncryption) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b, ok := c.buckets[bucket]; ok {
+		if obj, ok := b[key]; ok {
+			obj.serverSideEncryption = sse
+		}
+	}
+}
+
+func TestBackup_Deduplication_SHA256AndLegacyETag(t *testing.T) {
+	const bucket = "test-bucket"
+	const dirName = "2023 06 June 15 vacation"
+	const key = "2023 06 June 15 vacation (1 images, 0 videos, 0 live videos).tar.gz"
+
+	setupDir := func(t *testing.T, content string) string {
+		t.Helper()
+		sourceDir := filepath.Join(t.TempDir(), "source")
+		testDir := filepath.Join(sourceDir, dirName)
+		if err := os.MkdirAll(testDir, 0o755); err != nil {
+			t.Fatalf("Failed to create test directory: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(testDir, "photo1.jpg"), []byte(content), 0o644); err != nil {
+			t.Fatalf("Failed to write photo: %v", err)
+		}
+		// Pin modification time so tar headers remain deterministic across runs.
+		fixed := time.Date(2023, 6, 15, 12, 0, 0, 0, time.UTC)
+		_ = os.Chtimes(filepath.Join(testDir, "photo1.jpg"), fixed, fixed)
+		_ = os.Chtimes(testDir, fixed, fixed)
+		return sourceDir
+	}
+
+	t.Run("skips upload when pics-sha256 matches despite multipart ETag and SSE-KMS", func(t *testing.T) {
+		client := NewInMemoryS3Client()
+		backup := &s3Backup{client: client, extensions: NewExtensions()}
+		sourceDir := setupDir(t, "same-photo-bytes")
+
+		if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+			t.Fatalf("First backup failed: %v", err)
+		}
+
+		// Confirm PutObject recorded pics-sha256 metadata and native ChecksumSHA256.
+		head, err := client.HeadObject(testCtx, &s3.HeadObjectInput{Bucket: stringPtr(bucket), Key: stringPtr(key)})
+		if err != nil {
+			t.Fatalf("HeadObject failed: %v", err)
+		}
+		if head.Metadata[metadataSHA256Key] == "" {
+			t.Fatal("Expected pics-sha256 metadata to be stored on PutObject")
+		}
+		if head.ChecksumSHA256 == nil || *head.ChecksumSHA256 == "" {
+			t.Fatal("Expected ChecksumSHA256 to be stored on PutObject")
+		}
+
+		// Simulate an S3 multipart ETag and SSE-KMS encryption on the remote object.
+		client.SetObjectETag(bucket, key, "0123456789abcdef0123456789abcdef-4")
+		client.SetServerSideEncryption(bucket, key, types.ServerSideEncryptionAwsKms)
+
+		if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+			t.Fatalf("Expected deduplication skip via pics-sha256, got: %v", err)
+		}
+	})
+
+	t.Run("fails with hash mismatch when content changes under same key", func(t *testing.T) {
+		client := NewInMemoryS3Client()
+		backup := &s3Backup{client: client, extensions: NewExtensions()}
+		sourceDir := setupDir(t, "version-one")
+
+		if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+			t.Fatalf("First backup failed: %v", err)
+		}
+
+		sourceDir2 := setupDir(t, "version-two-different")
+		err := backup.BackupDirectories(testCtx, sourceDir2, bucket, 1, nil)
+		if err == nil || !strings.Contains(err.Error(), "hash mismatch") {
+			t.Fatalf("Expected hash mismatch error, got: %v", err)
+		}
+	})
+
+	t.Run("falls back to legacy single-part MD5 ETag when metadata is absent", func(t *testing.T) {
+		client := NewInMemoryS3Client()
+		backup := &s3Backup{client: client, extensions: NewExtensions()}
+		sourceDir := setupDir(t, "legacy-object")
+
+		if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+			t.Fatalf("First backup failed: %v", err)
+		}
+		// Strip metadata to mimic an object uploaded before pics-sha256 existed.
+		client.SetObjectMetadata(bucket, key, nil)
+
+		if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+			t.Fatalf("Expected legacy MD5 ETag match to skip, got: %v", err)
+		}
+
+		// Changing local bytes should trigger legacy MD5 mismatch.
+		sourceDir2 := setupDir(t, "legacy-object-modified")
+		err := backup.BackupDirectories(testCtx, sourceDir2, bucket, 1, nil)
+		if err == nil || !strings.Contains(err.Error(), "hash mismatch") {
+			t.Fatalf("Expected legacy MD5 hash mismatch, got: %v", err)
+		}
+	})
+
+	t.Run("rejects unverifiable legacy multipart or KMS object without metadata", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			etag string
+			sse  types.ServerSideEncryption
+		}{
+			{"multipart ETag", "0123456789abcdef0123456789abcdef-8", ""},
+			{"SSE-KMS object", "0123456789abcdef0123456789abcdef", types.ServerSideEncryptionAwsKms},
+			{"SSE-KMS DSSE object", "0123456789abcdef0123456789abcdef", types.ServerSideEncryptionAwsKmsDsse},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := NewInMemoryS3Client()
+				backup := &s3Backup{client: client, extensions: NewExtensions()}
+				sourceDir := setupDir(t, "legacy-unverifiable")
+
+				if err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil); err != nil {
+					t.Fatalf("First backup failed: %v", err)
+				}
+				client.SetObjectMetadata(bucket, key, nil)
+				client.SetObjectETag(bucket, key, tc.etag)
+				client.SetServerSideEncryption(bucket, key, tc.sse)
+
+				err := backup.BackupDirectories(testCtx, sourceDir, bucket, 1, nil)
+				if err == nil || !strings.Contains(err.Error(), "cannot verify existing S3 object") {
+					t.Fatalf("Expected unverifiable ETag error for %s, got: %v", tc.name, err)
+				}
+			})
 		}
 	})
 }
