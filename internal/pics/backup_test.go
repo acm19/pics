@@ -551,8 +551,80 @@ func TestS3Backup_MatchesFilter(t *testing.T) {
 			expected: false,
 		},
 		{
+			name:     "single-digit month",
+			key:      "2023 6 June 15 vacation (10 images, 5 videos).tar.gz",
+			filter:   RestoreFilter{FromYear: 2023, FromMonth: 6, ToYear: 2023, ToMonth: 6},
+			expected: true,
+		},
+		{
 			name:     "invalid key format",
 			key:      "invalid",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "missing tar.gz suffix",
+			key:      "2023 06 June 15 vacation.zip",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "unsafe directory name with slash",
+			key:      "sub/2023 06 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "too few fields",
+			key:      "2023 (5 images).tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "three-digit year rejected",
+			key:      "202 06 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "five-digit year rejected",
+			key:      "20234 06 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "non-numeric year rejected",
+			key:      "202a 06 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "zero year rejected",
+			key:      "0000 06 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "month zero rejected",
+			key:      "2023 00 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "month thirteen rejected",
+			key:      "2023 13 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "three-digit month rejected",
+			key:      "2023 006 June 15 vacation.tar.gz",
+			filter:   RestoreFilter{},
+			expected: false,
+		},
+		{
+			name:     "non-numeric month rejected",
+			key:      "2023 06a June 15 vacation.tar.gz",
 			filter:   RestoreFilter{},
 			expected: false,
 		},
@@ -595,6 +667,61 @@ func TestS3Backup_ExtractDirNameFromKey(t *testing.T) {
 			name:     "simple name",
 			key:      "vacation.tar.gz",
 			expected: "vacation",
+		},
+		{
+			name:     "missing tar.gz suffix",
+			key:      "vacation",
+			expected: "",
+		},
+		{
+			name:     "wrong extension",
+			key:      "vacation.zip",
+			expected: "",
+		},
+		{
+			name:     "empty before suffix",
+			key:      ".tar.gz",
+			expected: "",
+		},
+		{
+			name:     "empty before counts suffix",
+			key:      " (1 images).tar.gz",
+			expected: "",
+		},
+		{
+			name:     "single dot",
+			key:      "..tar.gz",
+			expected: "",
+		},
+		{
+			name:     "double dot",
+			key:      "...tar.gz",
+			expected: "",
+		},
+		{
+			name:     "forward slash",
+			key:      "nested/vacation.tar.gz",
+			expected: "",
+		},
+		{
+			name:     "path traversal",
+			key:      "../vacation.tar.gz",
+			expected: "",
+		},
+		{
+			name:     "backslash",
+			key:      `nested\vacation.tar.gz`,
+			expected: "",
+		},
+		{
+			name:     "colon or drive letter",
+			key:      "C:vacation.tar.gz",
+			expected: "",
+		},
+		{
+			name:     "NUL byte",
+			key:      "vac\x00ation.tar.gz",
+			expected: "",
 		},
 	}
 
@@ -721,6 +848,10 @@ func TestIsNotFoundError_APIError(t *testing.T) {
 }
 
 func TestParseRestoreHeader(t *testing.T) {
+	gmt := time.FixedZone("GMT", 0)
+	future := time.Now().In(gmt).Add(24 * time.Hour).Format(time.RFC1123)
+	past := time.Now().In(gmt).Add(-24 * time.Hour).Format(time.RFC1123)
+
 	tests := []struct {
 		name     string
 		header   *string
@@ -729,7 +860,11 @@ func TestParseRestoreHeader(t *testing.T) {
 		{"nil header", nil, archiveStateArchived},
 		{"empty header", stringPtr(""), archiveStateArchived},
 		{"thawing", stringPtr(`ongoing-request="true"`), archiveStateThawing},
-		{"ready", stringPtr(`ongoing-request="false", expiry-date="Fri, 01 Jan 2027 00:00:00 GMT"`), archiveStateReady},
+		{"ready with future expiry", stringPtr(fmt.Sprintf(`ongoing-request="false", expiry-date="%s"`, future)), archiveStateReady},
+		{"expired date treated as archived", stringPtr(fmt.Sprintf(`ongoing-request="false", expiry-date="%s"`, past)), archiveStateArchived},
+		{"missing expiry-date", stringPtr(`ongoing-request="false"`), archiveStateArchived},
+		{"unterminated expiry-date quote", stringPtr(`ongoing-request="false", expiry-date="Fri, 01 Jan 2099 00:00:00 GMT`), archiveStateArchived},
+		{"malformed expiry-date", stringPtr(`ongoing-request="false", expiry-date="not-a-valid-date"`), archiveStateArchived},
 		{"unrecognised", stringPtr("unexpected"), archiveStateArchived},
 	}
 
@@ -1453,5 +1588,87 @@ func TestExtractTarGz_ErrorPaths(t *testing.T) {
 	_ = os.MkdirAll(outConcat, 0o755)
 	if err := backup.extractTarGz(concatPath, outConcat); err == nil {
 		t.Error("Expected error for concatenated trailing gzip member")
+	}
+}
+
+func TestExtractDirNameFromKey_ParenthesesAndFullKeyValidation(t *testing.T) {
+	backup := &s3Backup{}
+
+	// Renamed directory containing parentheses must keep its full name when counts suffix is stripped
+	got := backup.extractDirNameFromKey("2023 06 June 15 Rome (Day 1) (10 images, 0 videos, 0 live videos).tar.gz")
+	if want := "2023 06 June 15 Rome (Day 1)"; got != want {
+		t.Errorf("Expected %q, got %q", want, got)
+	}
+	gotNoLive := backup.extractDirNameFromKey("2023 06 June 15 Rome (Day 1) (10 images, 2 videos).tar.gz")
+	if want := "2023 06 June 15 Rome (Day 1)"; gotNoLive != want {
+		t.Errorf("Expected %q, got %q", want, gotNoLive)
+	}
+	gotPlain := backup.extractDirNameFromKey("2023 06 June 15 Rome (Day 1).tar.gz")
+	if want := "2023 06 June 15 Rome (Day 1)"; gotPlain != want {
+		t.Errorf("Expected %q, got %q", want, gotPlain)
+	}
+
+	// Keys containing " (" before a path separator or traversal must be rejected on the full key
+	unsafeKeys := []string{
+		"2023 06 June 15 (archive)/sub/file.tar.gz",
+		"2023 06 June 15 (../evil)/x.tar.gz",
+		"2023 06 June 15 (a)\\b.tar.gz",
+		"2023 06 June 15 (a):b.tar.gz",
+	}
+	for _, k := range unsafeKeys {
+		if name := backup.extractDirNameFromKey(k); name != "" {
+			t.Errorf("extractDirNameFromKey(%q) = %q, expected empty string", k, name)
+		}
+		if backup.matchesFilter(k, RestoreFilter{}) {
+			t.Errorf("matchesFilter(%q) = true, expected false", k)
+		}
+	}
+
+	// Sub-1000 years must be rejected by matchesFilter
+	if backup.matchesFilter("0999 06 June 15 (1 images, 0 videos).tar.gz", RestoreFilter{}) {
+		t.Error("Expected year < 1000 to be rejected by matchesFilter")
+	}
+}
+
+func TestRestore_UpfrontTargetDirAndDanglingSymlinkChecks(t *testing.T) {
+	// Nil client proves upfront checks fail before making any S3 network call.
+	backup := &s3Backup{}
+	tmpDir := t.TempDir()
+
+	// Non-existent targetDir fails upfront in RestoreDirectories and restoreObject
+	missingDir := filepath.Join(tmpDir, "missing")
+	if err := backup.RestoreDirectories(context.Background(), "bucket", missingDir, RestoreFilter{}, 2, nil); err == nil {
+		t.Error("Expected RestoreDirectories to reject non-existent targetDir")
+	}
+	if err := backup.restoreObject(context.Background(), "bucket", missingDir, "2024 01 January 01.tar.gz"); err == nil {
+		t.Error("Expected restoreObject to reject non-existent targetDir")
+	}
+
+	// File as targetDir fails upfront
+	fileTarget := filepath.Join(tmpDir, "not-a-dir")
+	if err := os.WriteFile(fileTarget, []byte("x"), 0o644); err != nil {
+		t.Fatalf("Failed to write fileTarget: %v", err)
+	}
+	if err := backup.RestoreDirectories(context.Background(), "bucket", fileTarget, RestoreFilter{}, 2, nil); err == nil {
+		t.Error("Expected RestoreDirectories to reject file targetDir")
+	}
+	if err := backup.restoreObject(context.Background(), "bucket", fileTarget, "2024 01 January 01.tar.gz"); err == nil {
+		t.Error("Expected restoreObject to reject file targetDir")
+	}
+
+	// Pre-existing dangling symlink at targetPath is caught by os.Lstat before GetObject
+	targetDir := filepath.Join(tmpDir, "restore_out")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatalf("Failed to create targetDir: %v", err)
+	}
+	dangling := filepath.Join(targetDir, "2024 01 January 01")
+	if err := os.Symlink(filepath.Join(tmpDir, "nowhere"), dangling); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Skipping symlink test on Windows without privileges: %v", err)
+		}
+		t.Fatalf("Failed to create dangling symlink: %v", err)
+	}
+	if err := backup.restoreObject(context.Background(), "bucket", targetDir, "2024 01 January 01 (1 images, 0 videos).tar.gz"); err == nil || !strings.Contains(err.Error(), "directory already exists") {
+		t.Errorf("Expected directory already exists error for dangling symlink, got: %v", err)
 	}
 }

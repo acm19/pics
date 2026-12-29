@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/acm19/pics/internal/logger"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -538,13 +541,30 @@ func parseRestoreHeader(restore *string) archiveState {
 	if restore == nil || *restore == "" {
 		return archiveStateArchived
 	}
-	if strings.Contains(*restore, `ongoing-request="false"`) {
-		return archiveStateReady
-	}
-	if strings.Contains(*restore, `ongoing-request="true"`) {
+	header := *restore
+	if strings.Contains(header, `ongoing-request="true"`) {
 		return archiveStateThawing
 	}
-	return archiveStateArchived
+	if !strings.Contains(header, `ongoing-request="false"`) {
+		return archiveStateArchived
+	}
+
+	const expiryPrefix = `expiry-date="`
+	idx := strings.Index(header, expiryPrefix)
+	if idx == -1 {
+		return archiveStateArchived
+	}
+	rest := header[idx+len(expiryPrefix):]
+	endIdx := strings.IndexByte(rest, '"')
+	if endIdx == -1 {
+		return archiveStateArchived
+	}
+
+	expiry, err := time.Parse(time.RFC1123, rest[:endIdx])
+	if err != nil || !expiry.After(time.Now().UTC()) {
+		return archiveStateArchived
+	}
+	return archiveStateReady
 }
 
 func parseThawTier(tier ThawTier) (types.Tier, error) {
@@ -631,8 +651,8 @@ func (b *s3Backup) ThawDirectories(ctx context.Context, bucket string, opts Thaw
 	if restoreDays == 0 {
 		restoreDays = defaults.RestoreDays
 	}
-	if restoreDays < 0 {
-		return fmt.Errorf("restore days must be positive, got %d", restoreDays)
+	if restoreDays < 0 || restoreDays > math.MaxInt32 {
+		return fmt.Errorf("restore days must be between 1 and %d, got %d", math.MaxInt32, restoreDays)
 	}
 
 	maxConcurrent := opts.MaxConcurrency
@@ -729,6 +749,13 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 	if maxConcurrent <= 0 {
 		return fmt.Errorf("maxConcurrent must be positive, got %d", maxConcurrent)
 	}
+	info, err := os.Stat(targetDir)
+	if err != nil {
+		return fmt.Errorf("invalid target directory %s: %w", targetDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("target path is not a directory: %s", targetDir)
+	}
 
 	objectsToRestore, err := b.listFilteredObjects(ctx, bucket, filter)
 	if err != nil {
@@ -805,11 +832,22 @@ func (b *s3Backup) restoreObject(ctx context.Context, bucket, targetDir, key str
 	if dirName == "" {
 		return fmt.Errorf("invalid or unsafe directory name in S3 key: %s", key)
 	}
+
+	targetDirInfo, err := os.Stat(targetDir)
+	if err != nil {
+		return fmt.Errorf("invalid target directory %s: %w", targetDir, err)
+	}
+	if !targetDirInfo.IsDir() {
+		return fmt.Errorf("target path is not a directory: %s", targetDir)
+	}
+
 	targetPath := filepath.Join(targetDir, dirName)
 
-	// Check if directory already exists
-	if _, err := os.Stat(targetPath); err == nil {
+	// Check if directory (or symlink, including dangling symlinks) already exists
+	if _, err := os.Lstat(targetPath); err == nil {
 		return fmt.Errorf("directory already exists: %s", targetPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to inspect target directory %s: %w", targetPath, err)
 	}
 
 	// Create temporary directory for download
@@ -836,36 +874,105 @@ func (b *s3Backup) restoreObject(ctx context.Context, bucket, targetDir, key str
 	if err != nil {
 		return fmt.Errorf("failed to create archive file: %w", err)
 	}
-	defer file.Close()
 
 	if _, err := io.Copy(file, result.Body); err != nil {
+		_ = file.Close()
 		return fmt.Errorf("failed to write archive: %w", err)
 	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close archive file: %w", err)
+	}
 
-	// Extract tar.gz
-	logger.Info("Extracting archive", "archive", archivePath, "target", targetDir)
-	if err := b.extractTarGz(archivePath, targetDir); err != nil {
+	// Extract into a sibling staging directory so failed restores never leave
+	// partial directories at targetPath that would block retries
+	stagingDir, err := os.MkdirTemp(targetDir, ".pics_restore_staging_*")
+	if err != nil {
+		return fmt.Errorf("failed to create restore staging directory: %w", err)
+	}
+	defer func() {
+		if rmErr := os.RemoveAll(stagingDir); rmErr != nil {
+			logger.Warn("Failed to clean up restore staging directory", "dir", stagingDir, "error", rmErr)
+		}
+	}()
+
+	logger.Info("Extracting archive", "archive", archivePath, "target", stagingDir)
+	if err := b.extractTarGz(archivePath, stagingDir); err != nil {
 		return fmt.Errorf("failed to extract archive: %w", err)
+	}
+
+	stagedPath := filepath.Join(stagingDir, dirName)
+	info, err := os.Stat(stagedPath)
+	if err != nil {
+		return fmt.Errorf("archive did not contain expected directory %q: %w", dirName, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("archive entry %q is not a directory", dirName)
+	}
+
+	if err := os.Rename(stagedPath, targetPath); err != nil {
+		return fmt.Errorf("failed to move restored directory into place: %w", err)
 	}
 
 	logger.Info("Successfully restored directory", "directory", dirName)
 	return nil
 }
 
+// parseStrictUint parses an unsigned base-10 integer whose length lies within [minLen, maxLen].
+func parseStrictUint(s string, minLen, maxLen int) (int, bool) {
+	if len(s) < minLen || len(s) > maxLen {
+		return 0, false
+	}
+	value := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		value = value*10 + int(ch-'0')
+	}
+	return value, true
+}
+
+// backupKeyCountsSuffix matches the optional trailing media counts suffix added during backup.
+var backupKeyCountsSuffix = regexp.MustCompile(` \(\d+ images(?:, \d+ videos(?:, \d+ live videos)?)?\)$`)
+
+// parseDirNameFromKey validates an S3 backup key and returns the restored directory name
+// without logging, for quiet filtering during bucket scans.
+func parseDirNameFromKey(key string) (string, bool) {
+	// Reject path separators, volume prefixes, or NUL bytes on the full key before stripping suffixes.
+	if strings.ContainsAny(key, "/\\:\x00") {
+		return "", false
+	}
+	name, ok := strings.CutSuffix(key, ".tar.gz")
+	if !ok {
+		return "", false
+	}
+	name = backupKeyCountsSuffix.ReplaceAllString(name, "")
+	if name == "" || name == "." || name == ".." || !filepath.IsLocal(name) {
+		return "", false
+	}
+	return name, true
+}
+
 // matchesFilter checks if an S3 key matches the date filter
 func (b *s3Backup) matchesFilter(key string, filter RestoreFilter) bool {
-	// Parse year and month from key (format: "YYYY MM Month DD ...")
-	parts := strings.Fields(key)
+	dirName, ok := parseDirNameFromKey(key)
+	if !ok {
+		return false
+	}
+
+	// Parse strict 4-digit year (>= 1000) and 1-2 digit month from directory name (format: "YYYY MM Month DD ...")
+	parts := strings.Fields(dirName)
 	if len(parts) < 2 {
 		return false
 	}
 
-	year := 0
-	month := 0
-	fmt.Sscanf(parts[0], "%d", &year)
-	fmt.Sscanf(parts[1], "%d", &month)
-
-	if year == 0 || month == 0 {
+	year, ok := parseStrictUint(parts[0], 4, 4)
+	if !ok || year < 1000 {
+		return false
+	}
+	month, ok := parseStrictUint(parts[1], 1, 2)
+	if !ok || month < 1 || month > 12 {
 		return false
 	}
 
@@ -896,19 +1003,11 @@ func (b *s3Backup) matchesFilter(key string, filter RestoreFilter) bool {
 
 // extractDirNameFromKey extracts directory name from S3 key
 func (b *s3Backup) extractDirNameFromKey(key string) string {
-	// Remove ".tar.gz" extension
-	name := strings.TrimSuffix(key, ".tar.gz")
-	// Remove " (X images, Y videos[, Z live videos])" suffix
-	if idx := strings.Index(name, " ("); idx != -1 {
-		name = name[:idx]
-	}
-
-	// Validate to prevent path traversal attacks
-	if name == "" || strings.Contains(name, "..") || strings.Contains(name, string(filepath.Separator)) {
-		logger.Error("Invalid directory name extracted from S3 key", "key", key, "extracted", name)
+	name, ok := parseDirNameFromKey(key)
+	if !ok {
+		logger.Error("Invalid directory name extracted from S3 key", "key", key)
 		return ""
 	}
-
 	return name
 }
 
