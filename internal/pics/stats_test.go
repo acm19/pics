@@ -231,3 +231,233 @@ func TestFileStats_GetFileCount_OnlyDirectories(t *testing.T) {
 		t.Errorf("Expected count 0, got %d", count)
 	}
 }
+
+func TestFileStats_ValidateDirectories_OverlappingPaths(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir := createTestDir(t, tmpDir, "photos")
+	nestedInSource := createTestDir(t, sourceDir, "nested")
+	deepInSource := createTestDir(t, nestedInSource, "deep")
+	siblingWithPrefix := createTestDir(t, tmpDir, "photos2")
+
+	stats := NewFileStats()
+
+	t.Run("same directory", func(t *testing.T) {
+		if err := stats.ValidateDirectories(sourceDir, sourceDir); err == nil {
+			t.Error("Expected error when source and target are the same directory")
+		}
+	})
+
+	t.Run("same directory with uncleaned path", func(t *testing.T) {
+		unclean := sourceDir + string(filepath.Separator) + "."
+		if err := stats.ValidateDirectories(sourceDir, unclean); err == nil {
+			t.Error("Expected error when uncleaned paths refer to the same directory")
+		}
+	})
+
+	t.Run("same directory via symlink", func(t *testing.T) {
+		symlinkToSource := filepath.Join(tmpDir, "photos-link")
+		if err := os.Symlink(sourceDir, symlinkToSource); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+		if err := stats.ValidateDirectories(sourceDir, symlinkToSource); err == nil {
+			t.Error("Expected error when target is a symlink to source")
+		}
+	})
+
+	t.Run("target inside source", func(t *testing.T) {
+		if err := stats.ValidateDirectories(sourceDir, nestedInSource); err == nil {
+			t.Error("Expected error when target is inside source")
+		}
+		if err := stats.ValidateDirectories(sourceDir, deepInSource); err == nil {
+			t.Error("Expected error when target is deeply nested inside source")
+		}
+	})
+
+	t.Run("source inside target", func(t *testing.T) {
+		if err := stats.ValidateDirectories(nestedInSource, sourceDir); err == nil {
+			t.Error("Expected error when source is inside target")
+		}
+		if err := stats.ValidateDirectories(deepInSource, sourceDir); err == nil {
+			t.Error("Expected error when source is deeply nested inside target")
+		}
+	})
+
+	t.Run("sibling directory sharing name prefix is allowed", func(t *testing.T) {
+		if err := stats.ValidateDirectories(sourceDir, siblingWithPrefix); err != nil {
+			t.Errorf("Expected sibling directory with shared prefix to be valid, got: %v", err)
+		}
+	})
+}
+
+func TestIsSubpath_RootDirectory(t *testing.T) {
+	sep := string(filepath.Separator)
+	child := filepath.Join(sep, "tmp", "photos")
+
+	if !isSubpath(sep, child) {
+		t.Errorf("Expected %q to be recognised as inside %q", child, sep)
+	}
+	if isSubpath(child, sep) {
+		t.Errorf("Expected %q not to be recognised as inside %q", sep, child)
+	}
+	if isSubpath(sep, sep) {
+		t.Errorf("Expected %q not to be strictly nested inside itself", sep)
+	}
+}
+
+func TestFileStats_GetFileCount_ExcludesZeroByteAndNonRegular(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	validFile := createTestFile(t, tmpDir, "valid.jpg")
+	emptyFile := filepath.Join(tmpDir, "empty.jpg")
+	if err := os.WriteFile(emptyFile, []byte{}, 0644); err != nil {
+		t.Fatalf("Failed to create 0-byte file: %v", err)
+	}
+
+	stats := NewFileStats()
+
+	t.Run("excludes zero-byte files", func(t *testing.T) {
+		count, err := stats.GetFileCount(tmpDir)
+		if err != nil {
+			t.Fatalf("Expected no error, got: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("Expected count 1 (excluding 0-byte file), got %d", count)
+		}
+	})
+
+	t.Run("excludes symlinks from count and unsupported files", func(t *testing.T) {
+		validLink := filepath.Join(tmpDir, "link.jpg")
+		if err := os.Symlink(validFile, validLink); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+		brokenLink := filepath.Join(tmpDir, "broken.txt")
+		if err := os.Symlink(filepath.Join(tmpDir, "missing.txt"), brokenLink); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+
+		count, err := stats.GetFileCount(tmpDir)
+		if err != nil {
+			t.Fatalf("Expected no error, got: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("Expected count 1 (excluding symlinks), got %d", count)
+		}
+
+		unsupported, err := stats.GetUnsupportedFiles(tmpDir)
+		if err != nil {
+			t.Fatalf("Expected no error from GetUnsupportedFiles, got: %v", err)
+		}
+		if len(unsupported) != 0 {
+			t.Errorf("Expected symlinks to be excluded from unsupported files, got: %v", unsupported)
+		}
+	})
+
+	t.Run("symlinked root directory with and without trailing slash", func(t *testing.T) {
+		realDir := createTestDir(t, t.TempDir(), "real_src")
+		createTestFile(t, realDir, "photo.jpg")
+		createTestFile(t, realDir, "notes.txt")
+
+		linkRoot := filepath.Join(t.TempDir(), "src_link")
+		if err := os.Symlink(realDir, linkRoot); err != nil {
+			t.Skipf("Skipping symlink root assertion: %v", err)
+		}
+
+		for _, root := range []string{linkRoot, linkRoot + string(filepath.Separator)} {
+			count, err := stats.GetFileCount(root)
+			if err != nil {
+				t.Fatalf("GetFileCount(%q) failed: %v", root, err)
+			}
+			if count != 1 {
+				t.Errorf("GetFileCount(%q) = %d, expected 1", root, count)
+			}
+			unsupported, err := stats.GetUnsupportedFiles(root)
+			if err != nil {
+				t.Fatalf("GetUnsupportedFiles(%q) failed: %v", root, err)
+			}
+			if len(unsupported) != 1 {
+				t.Errorf("GetUnsupportedFiles(%q) returned %d files, expected 1", root, len(unsupported))
+			}
+		}
+	})
+}
+
+func TestFileStats_GetFileCount_DotPrefixedAndRelativeRoots(t *testing.T) {
+	tmpDir := t.TempDir()
+	dotRoot := createTestDir(t, tmpDir, ".hidden_root")
+	createTestFile(t, dotRoot, "photo1.jpg")
+	createTestFile(t, dotRoot, ".hidden.jpg")
+	createTestFile(t, createTestDir(t, dotRoot, ".dotdir"), "ignored.jpg")
+	subDir := createTestDir(t, dotRoot, "sub")
+	createTestFile(t, subDir, "photo2.jpg")
+
+	stats := NewFileStats()
+
+	count, err := stats.GetFileCount(dotRoot)
+	if err != nil {
+		t.Fatalf("Expected no error for dot-prefixed root, got: %v", err)
+	}
+	if count != 2 {
+		t.Errorf("Expected count 2 for dot-prefixed root, got %d", count)
+	}
+
+	t.Chdir(dotRoot)
+	count, err = stats.GetFileCount(".")
+	if err != nil {
+		t.Fatalf("Expected no error for '.', got: %v", err)
+	}
+	if count != 2 {
+		t.Errorf("Expected count 2 for '.', got %d", count)
+	}
+
+	t.Chdir(subDir)
+	count, err = stats.GetFileCount("..")
+	if err != nil {
+		t.Fatalf("Expected no error for '..', got: %v", err)
+	}
+	if count != 2 {
+		t.Errorf("Expected count 2 for '..', got %d", count)
+	}
+}
+
+func TestFileStats_GetUnsupportedFiles_DotPrefixedAndRelativeRoots(t *testing.T) {
+	tmpDir := t.TempDir()
+	dotRoot := createTestDir(t, tmpDir, ".hidden_root")
+	createTestFile(t, dotRoot, "photo.jpg")
+	createTestFile(t, dotRoot, "notes.txt")
+	createTestFile(t, dotRoot, ".secret.txt")
+	createTestFile(t, createTestDir(t, dotRoot, ".dotdir"), "ignored.txt")
+	subDir := createTestDir(t, dotRoot, "sub")
+	createTestFile(t, subDir, "readme.md")
+
+	stats := NewFileStats()
+
+	unsupported, err := stats.GetUnsupportedFiles(dotRoot)
+	if err != nil {
+		t.Fatalf("Expected no error for dot-prefixed root, got: %v", err)
+	}
+	if len(unsupported) != 2 {
+		t.Errorf("Expected 2 unsupported files in dot-prefixed root, got %d: %v", len(unsupported), unsupported)
+	}
+
+	t.Chdir(dotRoot)
+	unsupported, err = stats.GetUnsupportedFiles(".")
+	if err != nil {
+		t.Fatalf("Expected no error for '.', got: %v", err)
+	}
+	if len(unsupported) != 2 {
+		t.Errorf("Expected 2 unsupported files for '.', got %d: %v", len(unsupported), unsupported)
+	}
+
+	t.Chdir(subDir)
+	unsupported, err = stats.GetUnsupportedFiles("..")
+	if err != nil {
+		t.Fatalf("Expected no error for '..', got: %v", err)
+	}
+	if len(unsupported) != 2 {
+		t.Errorf("Expected 2 unsupported files for '..', got %d: %v", len(unsupported), unsupported)
+	}
+
+	if _, err := stats.GetUnsupportedFiles("/nonexistent/directory"); err == nil {
+		t.Error("Expected error for nonexistent directory, got nil")
+	}
+}
