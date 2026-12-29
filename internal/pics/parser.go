@@ -41,6 +41,10 @@ func NewMediaParser(jpegoptimPath string, organiser FileOrganiser, exifWriter Ex
 
 // Parse processes media files from source to target directory
 func (p *mediaParser) Parse(sourceDir, targetDir string, opts ParseOptions) error {
+	if err := p.stats.ValidateDirectories(sourceDir, targetDir); err != nil {
+		return err
+	}
+
 	sourceDir = strings.TrimSuffix(sourceDir, "/")
 	targetDir = strings.TrimSuffix(targetDir, "/")
 
@@ -237,16 +241,17 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 	defer close(jobs)
 	logger.Info("Discovering files to process", "source", sourceDir)
 
+	cleanSourceDir := resolveWalkRoot(sourceDir)
 	heicStemsByDir := make(map[string]map[string]struct{})
 
-	filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
+	filepath.Walk(cleanSourceDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			logger.Debug("Error accessing path", "path", path, "error", err)
 			return err
 		}
 
-		// Skip dot files and dot directories
-		if strings.HasPrefix(info.Name(), ".") {
+		// Skip dot files and dot directories, but never skip the root directory itself
+		if filepath.Clean(path) != cleanSourceDir && strings.HasPrefix(info.Name(), ".") {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -254,6 +259,11 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 		}
 
 		if info.IsDir() {
+			return nil
+		}
+
+		if !info.Mode().IsRegular() {
+			logger.Warn("Skipping non-regular file", "file", path)
 			return nil
 		}
 
@@ -265,7 +275,7 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 
 		if p.extensions.IsSupported(path) {
 			// Calculate relative path from source directory for prefixing
-			relPath, err := filepath.Rel(sourceDir, path)
+			relPath, err := filepath.Rel(cleanSourceDir, path)
 			if err != nil {
 				logger.Debug("Failed to calculate relative path", "path", path, "error", err)
 				return err
@@ -307,7 +317,7 @@ func (p *mediaParser) hasSiblingHEIC(filePath string, cache map[string]map[strin
 			logger.Warn("Failed to read directory while checking for sibling HEIC files", "dir", dir, "error", err)
 		} else {
 			for _, entry := range entries {
-				if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !entry.Type().IsRegular() {
 					continue
 				}
 				candidate := filepath.Join(dir, entry.Name())

@@ -626,3 +626,131 @@ func TestMediaParser_HasSiblingHEIC_UnreadableDir(t *testing.T) {
 		t.Error("Expected false when directory cannot be read")
 	}
 }
+
+func TestMediaParser_DiscoverFiles_DotPrefixedAndRelativeRoots(t *testing.T) {
+	tmpDir := t.TempDir()
+	dotRoot := createSubdir(t, tmpDir, ".hidden_source")
+	tmpTarget := createSubdir(t, tmpDir, "tmp")
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	createMediaFile(t, dotRoot, "visible.jpg", testDate)
+	createMediaFile(t, dotRoot, ".hidden.jpg", testDate)
+	createMediaFile(t, createSubdir(t, dotRoot, ".nested_hidden"), "ignored.jpg", testDate)
+	subDir := createSubdir(t, dotRoot, "sub")
+	createMediaFile(t, subDir, "nested.jpg", testDate)
+
+	p := &mediaParser{extensions: NewExtensions()}
+
+	collect := func(src string) []fileToProcess {
+		jobs := make(chan fileToProcess, 16)
+		p.discoverFiles(src, tmpTarget, jobs)
+		var out []fileToProcess
+		for j := range jobs {
+			out = append(out, j)
+		}
+		return out
+	}
+
+	// Dot-prefixed root directory should be traversed while child dot entries remain skipped.
+	if got := collect(dotRoot); len(got) != 2 {
+		t.Errorf("Expected 2 files in dot-prefixed root, got %d", len(got))
+	}
+
+	// Relative "." root directory should be traversed.
+	t.Chdir(dotRoot)
+	if got := collect("."); len(got) != 2 {
+		t.Errorf("Expected 2 files when walking '.', got %d", len(got))
+	}
+
+	// Relative ".." root directory should be traversed.
+	t.Chdir(subDir)
+	if got := collect(".."); len(got) != 2 {
+		t.Errorf("Expected 2 files when walking '..', got %d", len(got))
+	}
+}
+
+func TestMediaParser_DiscoverFiles_SkipsNonRegularAndZeroByteFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir := createSubdir(t, tmpDir, "source")
+	tmpTarget := createSubdir(t, tmpDir, "tmp")
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	validPath := createMediaFile(t, sourceDir, "valid.jpg", testDate)
+	emptyPath := filepath.Join(sourceDir, "empty.jpg")
+	if err := os.WriteFile(emptyPath, []byte{}, 0644); err != nil {
+		t.Fatalf("Failed to create 0-byte file: %v", err)
+	}
+
+	p := &mediaParser{extensions: NewExtensions()}
+	collect := func(src string) []fileToProcess {
+		jobs := make(chan fileToProcess, 8)
+		p.discoverFiles(src, tmpTarget, jobs)
+		var out []fileToProcess
+		for j := range jobs {
+			out = append(out, j)
+		}
+		return out
+	}
+
+	t.Run("skips zero-byte files", func(t *testing.T) {
+		discovered := collect(sourceDir)
+		if len(discovered) != 1 || discovered[0].srcPath != validPath {
+			t.Errorf("Expected only %q to be discovered, got %+v", validPath, discovered)
+		}
+	})
+
+	t.Run("skips symlinks and ignores symlinked sibling HEIC", func(t *testing.T) {
+		symlinkPath := filepath.Join(sourceDir, "link.jpg")
+		if err := os.Symlink(validPath, symlinkPath); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+		movPath := createMediaFile(t, sourceDir, "IMG_0001.MOV", testDate)
+		heicTarget := createMediaFile(t, tmpDir, "external.HEIC", testDate)
+		if err := os.Symlink(heicTarget, filepath.Join(sourceDir, "IMG_0001.HEIC")); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+
+		discovered := collect(sourceDir)
+		if len(discovered) != 2 {
+			t.Fatalf("Expected 2 regular files (valid.jpg and IMG_0001.MOV), got %+v", discovered)
+		}
+		for _, job := range discovered {
+			if job.srcPath == movPath && job.isLiveVideo {
+				t.Error("Expected MOV next to symlinked HEIC not to be treated as live video")
+			}
+		}
+	})
+
+	t.Run("follows symlinked root directory with and without trailing slash", func(t *testing.T) {
+		linkRoot := filepath.Join(tmpDir, "source-link")
+		if err := os.Symlink(sourceDir, linkRoot); err != nil {
+			t.Skipf("Skipping symlink root assertion: %v", err)
+		}
+		for _, root := range []string{linkRoot, linkRoot + string(filepath.Separator)} {
+			discovered := collect(root)
+			if len(discovered) == 0 {
+				t.Errorf("Expected files to be discovered through symlinked root %q", root)
+			}
+		}
+	})
+}
+
+func TestMediaParser_Parse_ValidatesOverlappingDirectories(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir := createSubdir(t, tmpDir, "source")
+	nestedDir := createSubdir(t, sourceDir, "nested")
+
+	p := createTestParser(t)
+	if err := p.Parse("", nestedDir, testParseOptions); err == nil {
+		t.Error("Expected error for empty source directory")
+	}
+	if err := p.Parse(sourceDir, sourceDir, testParseOptions); err == nil {
+		t.Error("Expected error when sourceDir equals targetDir")
+	}
+	if err := p.Parse(sourceDir, nestedDir, testParseOptions); err == nil {
+		t.Error("Expected error when targetDir is nested inside sourceDir")
+	}
+	if err := p.Parse(nestedDir, sourceDir, testParseOptions); err == nil {
+		t.Error("Expected error when sourceDir is nested inside targetDir")
+	}
+}
