@@ -1,8 +1,11 @@
 package pics
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -558,4 +561,222 @@ func TestFileOrganiser_UniquePathInDir_AndIncrementalNoNewVideos(t *testing.T) {
 	}
 	assertFileExists(t, filepath.Join(targetDir2, "2023 06 June 15", "ok.jpg"))
 	assertFileNotExists(t, filepath.Join(targetDir2, "2023 06 June 15", "corrupt.heic"))
+}
+
+func TestFileOrganiser_OrganiseVideosAndRenameImages_HiddenDirsAndNamedDateDirs(t *testing.T) {
+	tmpDir := t.TempDir()
+	_, targetDir := createDirs(t, tmpDir)
+
+	// Hidden dot directory must be skipped cleanly
+	hiddenDir := createDateDir(t, targetDir, ".Spotlight-V100")
+	createFile(t, hiddenDir, "ignored.jpg")
+
+	// Named date directory with more than 4 parts must be accepted with full baseName preserved
+	namedDir := createDateDir(t, targetDir, "2023 06 June 15 summer trip")
+	createFile(t, namedDir, "img1.jpg")
+	createFile(t, namedDir, "vid1.mov")
+
+	progressChan := make(chan ProgressEvent, 10)
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	if err := organiser.OrganiseVideosAndRenameImages(targetDir, progressChan); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	close(progressChan)
+
+	var progressEvents []ProgressEvent
+	for ev := range progressChan {
+		progressEvents = append(progressEvents, ev)
+	}
+	if len(progressEvents) == 0 {
+		t.Fatal("Expected at least one progress event from OrganiseVideosAndRenameImages")
+	}
+	for _, ev := range progressEvents {
+		if ev.Total != 1 {
+			t.Errorf("Expected progress Total == 1 (excluding hidden .Spotlight-V100), got %d", ev.Total)
+		}
+	}
+
+	// Hidden dir untouched
+	assertFileExists(t, filepath.Join(hiddenDir, "ignored.jpg"))
+
+	// Named date directory preserves full joined baseName
+	assertFileExists(t, filepath.Join(namedDir, "2023_06_June_15_summer_trip_00001.jpg"))
+	assertFileExists(t, filepath.Join(namedDir, "videos", "2023_06_June_15_summer_trip_00001.mov"))
+
+	// Invalid 4-token date directories must be rejected
+	invalidNames := []string{
+		"not a valid date",
+		"2023 06 July 15",
+		"2023 02 February 30",
+	}
+	for _, bad := range invalidNames {
+		_, badTarget := createDirs(t, t.TempDir())
+		createDateDir(t, badTarget, bad)
+		if err := organiser.OrganiseVideosAndRenameImages(badTarget, nil); err == nil {
+			t.Errorf("Expected error for invalid date directory %q, got nil", bad)
+		}
+	}
+}
+
+func TestFileOrganiser_MoveFile_CrossDeviceFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+	modTime := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	// 1. Successful EXDEV fallback copies atomically preserving mtime/perms and removes source
+	src := createFileWithDate(t, tmpDir, "cross_src.jpg", modTime)
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(src, 0640); err != nil {
+			t.Fatalf("Failed to chmod src: %v", err)
+		}
+	}
+	dst := filepath.Join(tmpDir, "cross_dst.jpg")
+
+	origRename := renameFile
+	origRemove := removeFile
+	t.Cleanup(func() {
+		renameFile = origRename
+		removeFile = origRemove
+	})
+	renameFile = func(oldpath, newpath string) error {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+	}
+
+	if err := moveFile(src, dst); err != nil {
+		t.Fatalf("Expected EXDEV fallback to succeed, got: %v", err)
+	}
+	assertFileNotExists(t, src)
+	assertFileExists(t, dst)
+	dstInfo, err := os.Stat(dst)
+	if err != nil {
+		t.Fatalf("Failed to stat moved file: %v", err)
+	}
+	assertTimeEqual(t, modTime, dstInfo.ModTime())
+	if runtime.GOOS != "windows" && dstInfo.Mode().Perm() != 0640 {
+		t.Errorf("Expected preserved mode 0640, got %o", dstInfo.Mode().Perm())
+	}
+
+	// 2. EXDEV fallback propagates copy error when destination directory does not exist
+	src2 := createFileWithDate(t, tmpDir, "cross_src2.jpg", modTime)
+	if err := moveFile(src2, filepath.Join(tmpDir, "missing_dir", "dst.jpg")); err == nil {
+		t.Error("Expected error when EXDEV copy fails")
+	}
+	assertFileExists(t, src2)
+
+	// 3. EXDEV fallback does not clobber existing destination and cleans up temp file if rename fails
+	existingDirDst := filepath.Join(tmpDir, "occupied_dir")
+	if err := os.MkdirAll(existingDirDst, 0755); err != nil {
+		t.Fatalf("Failed to create occupied_dir: %v", err)
+	}
+	sentinel := createFileWithDate(t, existingDirDst, "keep.txt", modTime)
+	if err := moveFile(src2, existingDirDst); err == nil {
+		t.Error("Expected error when atomic rename onto directory fails")
+	}
+	assertFileExists(t, src2)
+	assertFileExists(t, sentinel)
+	leftovers, _ := filepath.Glob(filepath.Join(tmpDir, ".pics-move-*"))
+	if len(leftovers) != 0 {
+		t.Errorf("Expected temp files to be cleaned up on failure, found: %v", leftovers)
+	}
+
+	// 4. EXDEV fallback propagates stat error when source does not exist
+	if err := moveFile(filepath.Join(tmpDir, "missing_src.jpg"), filepath.Join(tmpDir, "out_missing.jpg")); err == nil {
+		t.Error("Expected error when source does not exist during EXDEV fallback")
+	}
+
+	// 5. EXDEV fallback propagates remove error cleanly on all platforms
+	removeFile = func(string) error {
+		return errors.New("simulated remove failure")
+	}
+	src3 := createFileWithDate(t, tmpDir, "cross_src3.jpg", modTime)
+	if err := moveFile(src3, filepath.Join(tmpDir, "copied_dst.jpg")); err == nil {
+		t.Error("Expected error when removing source file fails")
+	}
+	removeFile = origRemove
+
+	// 6. Non-EXDEV rename error is returned directly
+	renameFile = origRename
+	if err := moveFile(filepath.Join(tmpDir, "does_not_exist.jpg"), filepath.Join(tmpDir, "out.jpg")); err == nil {
+		t.Error("Expected non-EXDEV error for nonexistent source")
+	}
+}
+
+
+func TestMoveFile_EXDEVAdditionalErrorPathsAndOrganiserPropagation(t *testing.T) {
+	tmpDir := t.TempDir()
+	modTime := time.Date(2023, 6, 15, 10, 0, 0, 0, time.Local)
+
+	origRename := renameFile
+	t.Cleanup(func() { renameFile = origRename })
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		unreadable := createFileWithDate(t, tmpDir, "unreadable.jpg", modTime)
+		if err := os.Chmod(unreadable, 0000); err != nil {
+			t.Fatalf("Failed to chmod unreadable file: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0644) })
+		renameFile = func(oldpath, newpath string) error {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+		}
+		if err := moveFile(unreadable, filepath.Join(tmpDir, "unreadable_dst.jpg")); err == nil {
+			t.Error("Expected EXDEV fallback error when source file cannot be opened")
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		srcDirAsFile := filepath.Join(tmpDir, "dir_as_src")
+		if err := os.MkdirAll(srcDirAsFile, 0755); err != nil {
+			t.Fatalf("Failed to create dir_as_src: %v", err)
+		}
+		renameFile = func(oldpath, newpath string) error {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+		}
+		if err := moveFile(srcDirAsFile, filepath.Join(tmpDir, "dir_dst.jpg")); err == nil {
+			t.Error("Expected EXDEV fallback error when copying from a directory")
+		}
+	}
+
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	srcDir, tgtDir := createDirs(t, t.TempDir())
+	createFileWithDate(t, srcDir, "photo.jpg", modTime)
+	renameFile = func(oldpath, newpath string) error {
+		return os.ErrPermission
+	}
+	if err := organiser.OrganiseByDate(srcDir, tgtDir, nil); err == nil {
+		t.Error("Expected OrganiseByDate to propagate moveFile error")
+	}
+
+	_, vidTarget := createDirs(t, t.TempDir())
+	dateDir := createDateDir(t, vidTarget, "2023 06 June 15")
+	createDateDir(t, dateDir, "videos")
+	createFile(t, dateDir, "clip.mov")
+	renameFile = func(oldpath, newpath string) error {
+		return os.ErrPermission
+	}
+	if err := organiser.OrganiseVideosAndRenameImages(vidTarget, nil); err == nil {
+		t.Error("Expected OrganiseVideosAndRenameImages to propagate moveFile error")
+	}
+}
+
+func TestMoveFile_EXDEVChtimesError(t *testing.T) {
+	tmpDir := t.TempDir()
+	modTime := time.Date(2023, 6, 15, 10, 0, 0, 0, time.Local)
+	src := createFileWithDate(t, tmpDir, "chtimes_src.jpg", modTime)
+
+	origRename := renameFile
+	origChtimes := chtimesFile
+	t.Cleanup(func() {
+		renameFile = origRename
+		chtimesFile = origChtimes
+	})
+	renameFile = func(oldpath, newpath string) error {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+	}
+	chtimesFile = func(string, time.Time, time.Time) error {
+		return errors.New("simulated chtimes failure")
+	}
+
+	if err := moveFile(src, filepath.Join(tmpDir, "chtimes_dst.jpg")); err == nil {
+		t.Fatal("Expected error when preserving timestamps fails during EXDEV fallback")
+	}
+	assertFileExists(t, src)
 }

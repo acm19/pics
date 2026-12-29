@@ -1,7 +1,9 @@
 package pics
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,71 @@ import (
 	"github.com/acm19/pics/internal/logger"
 	"github.com/barasher/go-exiftool"
 )
+
+// renameFile and removeFile allow tests to simulate cross-device rename and
+// post-copy remove failures deterministically across all platforms.
+var (
+	renameFile = os.Rename
+	removeFile  = os.Remove
+	chtimesFile = os.Chtimes
+)
+
+// moveFile moves src to dst, falling back to an atomic, permission- and
+// modification-time-preserving copy followed by removing src when src and dst
+// reside on different filesystems.
+func moveFile(src, dst string) error {
+	err := renameFile(src, dst)
+	if err == nil {
+		return nil
+	}
+	if !isCrossDeviceErr(err) {
+		return err
+	}
+	if err := copyFileAtomicPreserveMeta(src, dst); err != nil {
+		return err
+	}
+	return removeFile(src)
+}
+
+func copyFileAtomicPreserveMeta(src, dst string) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	srcFile, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(dst), ".pics-move-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	_, copyErr := io.Copy(tmpFile, srcFile)
+	chmodErr := tmpFile.Chmod(srcInfo.Mode().Perm())
+	syncErr := tmpFile.Sync()
+	closeErr := tmpFile.Close()
+	if err := errors.Join(copyErr, chmodErr, syncErr, closeErr); err != nil {
+		return err
+	}
+	if err := chtimesFile(tmpPath, srcInfo.ModTime(), srcInfo.ModTime()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
 
 // FileOrganiser defines the interface for organising files
 type FileOrganiser interface {
@@ -136,7 +203,7 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 		if err := os.MkdirAll(destDir, 0755); err != nil {
 			return err
 		}
-		if err := os.Rename(filePath, filepath.Join(destDir, entry.Name())); err != nil {
+		if err := moveFile(filePath, filepath.Join(destDir, entry.Name())); err != nil {
 			return err
 		}
 	}
@@ -150,17 +217,17 @@ func (o *fileOrganiser) OrganiseVideosAndRenameImages(targetDir string, progress
 		return err
 	}
 
-	// Count total directories
+	// Count total directories (skipping hidden dot directories)
 	totalDirs := 0
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
 			totalDirs++
 		}
 	}
 
 	current := 0
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
 		dirPath := filepath.Join(targetDir, entry.Name())
@@ -182,7 +249,12 @@ func (o *fileOrganiser) OrganiseVideosAndRenameImages(targetDir string, progress
 		}
 
 		parts := strings.Fields(entry.Name())
-		if len(parts) != 4 {
+		if len(parts) < 4 {
+			return fmt.Errorf("unexpected directory name format: %s", entry.Name())
+		}
+		datePrefix := strings.Join(parts[:4], " ")
+		parsedDate, err := time.Parse("2006 01 January 02", datePrefix)
+		if err != nil || parsedDate.Format("2006 01 January 02") != datePrefix {
 			return fmt.Errorf("unexpected directory name format: %s", entry.Name())
 		}
 		baseName := strings.Join(parts, "_")
@@ -235,7 +307,7 @@ func (o *fileOrganiser) organiseVideos(dir string, baseName string, pairedRootMo
 			if err != nil {
 				return fmt.Errorf("failed to resolve destination path in %s: %w", videosDirName, err)
 			}
-			if err := os.Rename(srcPath, dstPath); err != nil {
+			if err := moveFile(srcPath, dstPath); err != nil {
 				return fmt.Errorf("failed to move video %s to %s: %w", srcPath, dstPath, err)
 			}
 			moved++
