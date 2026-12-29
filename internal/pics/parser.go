@@ -1,6 +1,7 @@
 package pics
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -114,8 +115,16 @@ func (p *mediaParser) copyAndCompressFiles(sourceDir, tmpTarget string, opts Par
 	}
 
 	jobs := make(chan fileToProcess, numWorkers)
-	var wg sync.WaitGroup
-	errChan := make(chan error, numWorkers)
+	var (
+		wg     sync.WaitGroup
+		errsMu sync.Mutex
+		errs   []error
+	)
+	recordErr := func(err error) {
+		errsMu.Lock()
+		errs = append(errs, err)
+		errsMu.Unlock()
+	}
 
 	// Track progress
 	var processedCount atomic.Int64
@@ -125,39 +134,34 @@ func (p *mediaParser) copyAndCompressFiles(sourceDir, tmpTarget string, opts Par
 	// Start worker pool first
 	for i := 0; i < numWorkers; i++ {
 		wg.Add(1)
-		go p.processFileWorker(jobs, errChan, opts, &wg, &processedCount, &totalCount)
+		go p.processFileWorker(jobs, recordErr, opts, &wg, &processedCount, &totalCount)
 	}
 
 	// Discover files in background (feeds workers as it discovers)
-	go p.discoverFiles(sourceDir, tmpTarget, jobs)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.discoverFiles(sourceDir, tmpTarget, jobs)
+	}()
 
 	wg.Wait()
-	close(errChan)
 
-	// Collect all errors from workers
-	var errors []error
-	for err := range errChan {
-		if err != nil {
-			errors = append(errors, err)
-		}
-	}
-
-	// Return first error if any occurred
-	if len(errors) > 0 {
-		if len(errors) > 1 {
-			logger.Error("Multiple errors occurred during processing", "error_count", len(errors))
-			for i, err := range errors {
+	// Return all errors if any occurred
+	if len(errs) > 0 {
+		if len(errs) > 1 {
+			logger.Error("Multiple errors occurred during processing", "error_count", len(errs))
+			for i, err := range errs {
 				logger.Error("Processing error", "index", i+1, "error", err)
 			}
 		}
-		return errors[0]
+		return errors.Join(errs...)
 	}
 
 	return nil
 }
 
 // processFileWorker processes files from the jobs channel
-func (p *mediaParser) processFileWorker(jobs <-chan fileToProcess, errChan chan<- error, opts ParseOptions, wg *sync.WaitGroup, processedCount *atomic.Int64, totalCount *atomic.Int64) {
+func (p *mediaParser) processFileWorker(jobs <-chan fileToProcess, recordErr func(error), opts ParseOptions, wg *sync.WaitGroup, processedCount *atomic.Int64, totalCount *atomic.Int64) {
 	defer wg.Done()
 	for file := range jobs {
 		logger.Debug("Copying file", "from", file.srcPath, "to", file.destPath)
@@ -184,7 +188,7 @@ func (p *mediaParser) processFileWorker(jobs <-chan fileToProcess, errChan chan<
 		}
 
 		if err := copyFilePreserveTime(file.srcPath, file.destPath); err != nil {
-			errChan <- fmt.Errorf("failed to copy %s: %w", file.srcPath, err)
+			recordErr(fmt.Errorf("failed to copy %s: %w", file.srcPath, err))
 			continue
 		}
 
