@@ -125,24 +125,31 @@ func (p *progressReporter) advance(file, messageFormat string) {
 }
 
 // runWorkerPool runs a worker pool and collects results
-func runWorkerPool[T any](jobs []T, maxConcurrent int, workerFunc func(T) error) error {
+func runWorkerPool[T any](ctx context.Context, jobs []T, maxConcurrent int, workerFunc func(T) error) error {
+	if maxConcurrent <= 0 {
+		return fmt.Errorf("maxConcurrent must be positive, got %d", maxConcurrent)
+	}
 	if len(jobs) == 0 {
 		return nil
 	}
 
+	workerCount := min(maxConcurrent, len(jobs))
 	jobsChan := make(chan T, len(jobs))
 	results := make(chan error, len(jobs))
 	var wg sync.WaitGroup
 
 	// Start workers
-	for i := range maxConcurrent {
+	for range workerCount {
 		wg.Add(1)
-		go func(workerID int) {
+		go func() {
 			defer wg.Done()
 			for job := range jobsChan {
+				if ctx.Err() != nil {
+					return
+				}
 				results <- workerFunc(job)
 			}
-		}(i)
+		}()
 	}
 
 	// Send jobs
@@ -156,18 +163,32 @@ func runWorkerPool[T any](jobs []T, maxConcurrent int, workerFunc func(T) error)
 	close(results)
 
 	// Collect errors
-	var errors []error
+	var errs []error
 	successCount := 0
 	for err := range results {
 		if err != nil {
-			errors = append(errors, err)
+			errs = append(errs, err)
 		} else {
 			successCount++
 		}
 	}
 
-	if len(errors) > 0 {
-		return fmt.Errorf("completed with %d successes and %d failures", successCount, len(errors))
+	// Include context cancellation once even if many queued jobs were skipped.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		hasCtxErr := false
+		for _, err := range errs {
+			if errors.Is(err, ctxErr) {
+				hasCtxErr = true
+				break
+			}
+		}
+		if !hasCtxErr {
+			errs = append(errs, ctxErr)
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("completed with %d successes and %d failures: %w", successCount, len(errs), errors.Join(errs...))
 	}
 
 	return nil
@@ -175,6 +196,10 @@ func runWorkerPool[T any](jobs []T, maxConcurrent int, workerFunc func(T) error)
 
 // BackupDirectories backs up all subdirectories to S3 in parallel
 func (b *s3Backup) BackupDirectories(ctx context.Context, sourceDir, bucket string, maxConcurrent int, progressChan chan<- ProgressEvent) error {
+	if maxConcurrent <= 0 {
+		return fmt.Errorf("maxConcurrent must be positive, got %d", maxConcurrent)
+	}
+
 	// Find all subdirectories
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {
@@ -199,7 +224,7 @@ func (b *s3Backup) BackupDirectories(ctx context.Context, sourceDir, bucket stri
 	progress := newProgressReporter(progressChan, "backing up", len(directories))
 
 	// Run worker pool
-	err = runWorkerPool(directories, maxConcurrent, func(dirName string) error {
+	err = runWorkerPool(ctx, directories, maxConcurrent, func(dirName string) error {
 		logger.Debug("Processing directory", "directory", dirName)
 		progress.advance(dirName, "Backing up directory %d of %d")
 
@@ -640,7 +665,7 @@ func (b *s3Backup) ThawDirectories(ctx context.Context, bucket string, opts Thaw
 	var inProgressCount atomic.Int64
 	var alreadyReadyCount atomic.Int64
 
-	err = runWorkerPool(objectsToThaw, maxConcurrent, func(obj types.Object) error {
+	err = runWorkerPool(ctx, objectsToThaw, maxConcurrent, func(obj types.Object) error {
 		key := *obj.Key
 		progress.advance(key, "Checking thaw status %d of %d")
 
@@ -701,6 +726,10 @@ func (b *s3Backup) ThawDirectories(ctx context.Context, bucket string, opts Thaw
 
 // RestoreDirectories restores directories from S3 to target directory
 func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir string, filter RestoreFilter, maxConcurrent int, progressChan chan<- ProgressEvent) error {
+	if maxConcurrent <= 0 {
+		return fmt.Errorf("maxConcurrent must be positive, got %d", maxConcurrent)
+	}
+
 	objectsToRestore, err := b.listFilteredObjects(ctx, bucket, filter)
 	if err != nil {
 		return err
@@ -714,7 +743,7 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 	// Verify upfront that all archived objects are thawed before downloading anything
 	var needsThaw atomic.Int64
 	var stillThawing atomic.Int64
-	if err := runWorkerPool(objectsToRestore, maxConcurrent, func(obj types.Object) error {
+	if err := runWorkerPool(ctx, objectsToRestore, maxConcurrent, func(obj types.Object) error {
 		state, err := b.getArchiveStatus(ctx, bucket, obj)
 		if err != nil {
 			return err
@@ -748,7 +777,7 @@ func (b *s3Backup) RestoreDirectories(ctx context.Context, bucket, targetDir str
 	progress := newProgressReporter(progressChan, "restoring", len(objectsToRestore))
 
 	// Run worker pool
-	err = runWorkerPool(objectsToRestore, maxConcurrent, func(obj types.Object) error {
+	err = runWorkerPool(ctx, objectsToRestore, maxConcurrent, func(obj types.Object) error {
 		logger.Debug("Processing object", "key", *obj.Key)
 		progress.advance(*obj.Key, "Restoring directory %d of %d")
 
