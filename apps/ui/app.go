@@ -39,12 +39,14 @@ var (
 
 // App struct manages desktop application state and Wails v3 service operations.
 type App struct {
-	ctx           context.Context
-	app           *application.App
-	exiftoolPath  string
-	jpegoptimPath string
-	exiftool      *exiftool.Exiftool
-	renamer       pics.DirectoryRenamer
+	ctx              context.Context
+	app              *application.App
+	exiftoolPath     string
+	jpegoptimPath    string
+	toolsDir         string
+	toolsCleanupOnce sync.Once
+	exiftool         *exiftool.Exiftool
+	renamer          pics.DirectoryRenamer
 
 	opMu         sync.Mutex
 	shuttingDown bool
@@ -61,7 +63,7 @@ type App struct {
 }
 
 // NewApp creates a new App service instance.
-func NewApp(exiftoolPath, jpegoptimPath string) *App {
+func NewApp(exiftoolPath, jpegoptimPath, toolsDir string) *App {
 	// Initialise single exiftool instance for reuse
 	et, err := exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(exiftoolPath))
 	if err != nil {
@@ -70,12 +72,14 @@ func NewApp(exiftoolPath, jpegoptimPath string) *App {
 		return &App{
 			exiftoolPath:  exiftoolPath,
 			jpegoptimPath: jpegoptimPath,
+			toolsDir:      toolsDir,
 		}
 	}
 
 	return &App{
 		exiftoolPath:  exiftoolPath,
 		jpegoptimPath: jpegoptimPath,
+		toolsDir:      toolsDir,
 		exiftool:      et,
 		renamer:       pics.NewDirectoryRenamer(et),
 	}
@@ -126,8 +130,21 @@ func (a *App) ServiceShutdown() error {
 				closeErr = err
 			}
 		}
+		a.cleanupToolsDir()
 	})
 	return closeErr
+}
+
+// cleanupToolsDir removes the private temporary directory holding extracted binaries.
+func (a *App) cleanupToolsDir() {
+	a.toolsCleanupOnce.Do(func() {
+		if a.toolsDir == "" {
+			return
+		}
+		if err := os.RemoveAll(a.toolsDir); err != nil {
+			logger.Error("Failed to clean up tools directory", "path", a.toolsDir, "error", err)
+		}
+	})
 }
 
 // beginOperation serialises active operations and ties them to a cancellable context
