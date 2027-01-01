@@ -16,7 +16,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Remove external licence checkbox block
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const body = context.payload.pull_request.body || '';
@@ -43,7 +43,7 @@ jobs:
       contents: read
     steps:
       - name: Check GPL-3.0 licence acknowledgement checkbox
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const body = context.payload.pull_request.body || '';

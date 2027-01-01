@@ -88,7 +88,7 @@ jobs:
     - name: Generate Wails frontend bindings
       working-directory: apps/ui
       # renovate: datasource=go depName=github.com/wailsapp/wails/v2
-      run: go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.1 generate module
+      run: go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.8 generate module
 
     - name: Build UI frontend
       working-directory: apps/ui/frontend
