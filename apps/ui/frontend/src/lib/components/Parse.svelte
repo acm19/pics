@@ -1,9 +1,10 @@
 <script>
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { Events } from '@wailsio/runtime';
   import { Parse, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
-  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
   import { subscribeProgress } from '../progressEvents.js';
+  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
+  import { formatError } from '../dateFilter';
 
   let sourceDir = '';
   let targetDir = '';
@@ -15,25 +16,35 @@
   let error = '';
   let success = false;
 
-  let unsubscribeProgress;
+  let unsubscribeProgress = null;
 
   onMount(() => {
-    unsubscribeProgress = subscribeProgress(Events, (data) => {
-      if (isProcessing) progress = data;
-    }, 'parse:progress');
+    try {
+      unsubscribeProgress = subscribeProgress(Events, (data) => {
+        if (isProcessing) progress = data;
+      }, 'parse:progress');
+    } catch (err) {
+      error = formatError(err);
+    }
   });
 
   onDestroy(() => {
-    unsubscribeProgress?.();
+    if (typeof unsubscribeProgress === 'function') {
+      unsubscribeProgress();
+      unsubscribeProgress = null;
+    }
   });
 
   async function selectSource() {
     if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
-      if (dir) sourceDir = dir;
+      if (dir) {
+        sourceDir = dir;
+        error = '';
+      }
     } catch (err) {
-      console.error('Failed to select directory:', err);
+      error = formatError(err);
     }
   }
 
@@ -41,9 +52,12 @@
     if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
-      if (dir) targetDir = dir;
+      if (dir) {
+        targetDir = dir;
+        error = '';
+      }
     } catch (err) {
-      console.error('Failed to select directory:', err);
+      error = formatError(err);
     }
   }
 
@@ -52,6 +66,18 @@
 
     if (!sourceDir || !targetDir) {
       error = 'Please select both source and target directories';
+      return;
+    }
+
+    const parsedQuality = Number(jpegQuality);
+    if (compressJPEGs && (!Number.isInteger(parsedQuality) || parsedQuality < 1 || parsedQuality > 100)) {
+      error = 'JPEG quality must be a whole number between 1 and 100';
+      return;
+    }
+
+    const parsedConcurrency = Number(maxConcurrency);
+    if (!Number.isInteger(parsedConcurrency) || parsedConcurrency < 1 || parsedConcurrency > 500) {
+      error = 'Max concurrency must be a whole number between 1 and 500';
       return;
     }
 
@@ -66,28 +92,29 @@
         sourceDir,
         targetDir,
         compressJPEGs,
-        jpegQuality,
-        maxConcurrency,
+        jpegQuality: compressJPEGs ? parsedQuality : 50,
+        maxConcurrency: parsedConcurrency,
       });
       success = true;
       progress = { stage: 'completed', current: 0, total: 0, message: 'Processing completed successfully!', file: '' };
     } catch (err) {
-      error = err.toString();
+      error = formatError(err);
     } finally {
       isProcessing = false;
       activeOperation.finish('parse');
     }
   }
 
-  $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
   $: anotherOperationActive = isOtherOperationActive($activeOperation, 'parse');
   $: isDisabled = isProcessing || anotherOperationActive;
+  $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 </script>
 
 <div class="parse">
   <h2>Parse & Organise Media Files</h2>
   <p class="description">
-    Copy and organise photos and videos by date. Optionally compress JPEGs while preserving EXIF metadata.
+    Copy and organise photos, videos (<code>videos/</code>), and paired live videos (<code>live_videos/</code>)
+    by date. Optionally compress JPEGs while preserving EXIF metadata.
   </p>
 
   <div class="form">
@@ -117,13 +144,13 @@
     {#if compressJPEGs}
       <div class="form-group">
         <label for="quality">JPEG Quality (1-100)</label>
-        <input type="number" id="quality" bind:value={jpegQuality} min="1" max="100" disabled={isDisabled} />
+        <input type="number" id="quality" bind:value={jpegQuality} min="1" max="100" step="1" disabled={isDisabled} />
       </div>
     {/if}
 
     <div class="form-group">
-      <label for="concurrency">Max Concurrency</label>
-      <input type="number" id="concurrency" bind:value={maxConcurrency} min="1" max="500" disabled={isDisabled} />
+      <label for="concurrency">Max Concurrency (1-500)</label>
+      <input type="number" id="concurrency" bind:value={maxConcurrency} min="1" max="500" step="1" disabled={isDisabled} />
     </div>
 
     <button class="btn-primary" on:click={startParse} disabled={isDisabled || !sourceDir || !targetDir}>
@@ -178,6 +205,14 @@
     margin: 0 0 24px 0;
     color: var(--text-secondary);
     font-size: 14px;
+  }
+
+  .description code {
+    background-color: var(--secondary-bg);
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-family: monospace;
+    font-size: 13px;
   }
 
   .form {

@@ -1,9 +1,10 @@
 <script>
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { Events } from '@wailsio/runtime';
   import { Backup, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
-  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
   import { subscribeProgress } from '../progressEvents.js';
+  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
+  import { formatError } from '../dateFilter';
 
   let sourceDir = '';
   let bucket = '';
@@ -12,33 +13,44 @@
   let error = '';
   let success = false;
 
-  let unsubscribeProgress;
+  let unsubscribeProgress = null;
 
   onMount(() => {
-    unsubscribeProgress = subscribeProgress(Events, (data) => {
-      if (isProcessing) progress = data;
-    }, 'backup:progress');
+    try {
+      unsubscribeProgress = subscribeProgress(Events, (data) => {
+        if (isProcessing) progress = data;
+      }, 'backup:progress');
+    } catch (err) {
+      error = formatError(err);
+    }
   });
 
   onDestroy(() => {
-    unsubscribeProgress?.();
+    if (typeof unsubscribeProgress === 'function') {
+      unsubscribeProgress();
+      unsubscribeProgress = null;
+    }
   });
 
   async function selectSource() {
     if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
-      if (dir) sourceDir = dir;
+      if (dir) {
+        sourceDir = dir;
+        error = '';
+      }
     } catch (err) {
-      console.error('Failed to select directory:', err);
+      error = formatError(err);
     }
   }
 
   async function startBackup() {
     if (isDisabled) return;
 
-    if (!sourceDir || !bucket) {
-      error = 'Please select source directory and enter S3 bucket name';
+    const trimmedBucket = bucket.trim();
+    if (!sourceDir || !trimmedBucket) {
+      error = 'Please select a source directory and enter an S3 bucket name';
       return;
     }
 
@@ -49,26 +61,27 @@
     progress = { stage: '', current: 0, total: 0, message: '', file: '' };
 
     try {
-      await Backup({ sourceDir, bucket });
+      await Backup({ sourceDir, bucket: trimmedBucket });
       success = true;
       progress = { stage: 'completed', current: 0, total: 0, message: 'Backup completed successfully!', file: '' };
     } catch (err) {
-      error = err.toString();
+      error = formatError(err);
     } finally {
       isProcessing = false;
       activeOperation.finish('backup');
     }
   }
 
-  $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
   $: anotherOperationActive = isOtherOperationActive($activeOperation, 'backup');
   $: isDisabled = isProcessing || anotherOperationActive;
+  $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 </script>
 
 <div class="backup">
   <h2>Backup to S3</h2>
   <p class="description">
-    Create tar.gz archives of subdirectories and upload to S3 with MD5 deduplication.
+    Create <code>tar.gz</code> archives of subdirectories (including <code>videos/</code> and <code>live_videos/</code>)
+    and upload them to S3 Glacier Deep Archive with SHA-256 deduplication.
   </p>
 
   <div class="form">
@@ -85,7 +98,7 @@
       <input type="text" id="backup-bucket" bind:value={bucket} placeholder="my-backup-bucket" disabled={isDisabled} />
     </div>
 
-    <button class="btn-primary" on:click={startBackup} disabled={isDisabled || !sourceDir || !bucket}>
+    <button class="btn-primary" on:click={startBackup} disabled={isDisabled || !sourceDir || !bucket.trim()}>
       {isProcessing ? 'Backing up...' : anotherOperationActive ? 'Another operation is in progress...' : 'Start Backup'}
     </button>
   </div>
@@ -137,6 +150,14 @@
     margin: 0 0 24px 0;
     color: var(--text-secondary);
     font-size: 14px;
+  }
+
+  .description code {
+    background-color: var(--secondary-bg);
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-family: monospace;
+    font-size: 13px;
   }
 
   .form {
