@@ -1,23 +1,11 @@
 <script>
-  import { onMount } from 'svelte';
+  import { Rename, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
 
   let directory = '';
   let newName = '';
   let isProcessing = false;
   let error = '';
   let success = false;
-
-  let SelectDirectory, Rename;
-
-  onMount(async () => {
-    try {
-      const module = await import('../wailsjs/go/main/App');
-      SelectDirectory = module.SelectDirectory;
-      Rename = module.Rename;
-    } catch (err) {
-      console.error('Failed to load Wails bindings:', err);
-    }
-  });
 
   async function selectDir() {
     try {

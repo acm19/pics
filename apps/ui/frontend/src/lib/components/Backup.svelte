@@ -1,6 +1,8 @@
 <script>
-  import { onMount } from 'svelte';
-  import { EventsOn } from '../wailsjs/runtime/runtime';
+  import { onDestroy, onMount } from 'svelte';
+  import { Events } from '@wailsio/runtime';
+  import { Backup, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
+  import { subscribeProgress } from '../progressEvents.js';
 
   let sourceDir = '';
   let bucket = '';
@@ -8,21 +10,16 @@
   let progress = { stage: '', current: 0, total: 0, message: '', file: '' };
   let error = '';
   let success = false;
+  let unsubscribeProgress;
 
-  let SelectDirectory, Backup;
+  onMount(() => {
+    unsubscribeProgress = subscribeProgress(Events, (data) => {
+      progress = data;
+    });
+  });
 
-  onMount(async () => {
-    try {
-      const module = await import('../wailsjs/go/main/App');
-      SelectDirectory = module.SelectDirectory;
-      Backup = module.Backup;
-
-      EventsOn('progress', (data) => {
-        progress = data;
-      });
-    } catch (err) {
-      console.error('Failed to load Wails bindings:', err);
-    }
+  onDestroy(() => {
+    unsubscribeProgress?.();
   });
 
   async function selectSource() {

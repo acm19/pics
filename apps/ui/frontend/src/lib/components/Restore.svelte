@@ -1,6 +1,8 @@
 <script>
-  import { onMount } from 'svelte';
-  import { EventsOn } from '../wailsjs/runtime/runtime';
+  import { onDestroy, onMount } from 'svelte';
+  import { Events } from '@wailsio/runtime';
+  import { Restore, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
+  import { subscribeProgress } from '../progressEvents.js';
 
   let bucket = '';
   let targetDir = '';
@@ -12,8 +14,7 @@
   let progress = { stage: '', current: 0, total: 0, message: '', file: '' };
   let error = '';
   let success = false;
-
-  let SelectDirectory, Restore;
+  let unsubscribeProgress;
 
   // Generate year options (current year - 10 to current year + 1)
   const currentYear = new Date().getFullYear();
@@ -41,18 +42,14 @@
   $: if (!fromYear) fromMonth = '';
   $: if (!toYear) toMonth = '';
 
-  onMount(async () => {
-    try {
-      const module = await import('../wailsjs/go/main/App');
-      SelectDirectory = module.SelectDirectory;
-      Restore = module.Restore;
+  onMount(() => {
+    unsubscribeProgress = subscribeProgress(Events, (data) => {
+      progress = data;
+    });
+  });
 
-      EventsOn('progress', (data) => {
-        progress = data;
-      });
-    } catch (err) {
-      console.error('Failed to load Wails bindings:', err);
-    }
+  onDestroy(() => {
+    unsubscribeProgress?.();
   });
 
   async function selectTarget() {
