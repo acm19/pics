@@ -5,6 +5,7 @@
   import Backup from './lib/components/Backup.svelte';
   import Restore from './lib/components/Restore.svelte';
   import { GetVersion } from '../bindings/github.com/acm19/pics/apps/ui/app.js';
+  import { activeOperation } from './lib/operationStore.js';
 
   let activeTab = 'parse';
   let version = 'dev';
@@ -39,20 +40,26 @@
         on:click={() => activeTab = tab.id}
       >
         {tab.label}
+        {#if $activeOperation === tab.id}
+          <span class="running-dot" title="Operation in progress"></span>
+        {/if}
       </button>
     {/each}
   </nav>
 
   <main class="content">
-    {#if activeTab === 'parse'}
+    <div class="tab-panel" hidden={activeTab !== 'parse'}>
       <Parse />
-    {:else if activeTab === 'rename'}
+    </div>
+    <div class="tab-panel" hidden={activeTab !== 'rename'}>
       <Rename />
-    {:else if activeTab === 'backup'}
+    </div>
+    <div class="tab-panel" hidden={activeTab !== 'backup'}>
       <Backup />
-    {:else if activeTab === 'restore'}
+    </div>
+    <div class="tab-panel" hidden={activeTab !== 'restore'}>
       <Restore />
-    {/if}
+    </div>
   </main>
 </div>
 
@@ -87,6 +94,7 @@
 
   .tabs {
     display: flex;
+    flex-wrap: wrap;
     background-color: var(--secondary-bg);
     border-bottom: 1px solid var(--border);
     padding: 0 16px;
@@ -101,6 +109,9 @@
     font-size: 14px;
     cursor: pointer;
     position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     transition: color 0.2s;
   }
 
@@ -123,9 +134,21 @@
     background-color: var(--accent);
   }
 
+  .running-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: var(--accent);
+    display: inline-block;
+  }
+
   .content {
     flex: 1;
     overflow-y: auto;
     padding: 24px;
+  }
+
+  .tab-panel[hidden] {
+    display: none;
   }
 </style>

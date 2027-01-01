@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { Events } from '@wailsio/runtime';
   import { Parse, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
+  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
   import { subscribeProgress } from '../progressEvents.js';
 
   let sourceDir = '';
@@ -13,11 +14,12 @@
   let progress = { stage: '', current: 0, total: 0, message: '', file: '' };
   let error = '';
   let success = false;
+
   let unsubscribeProgress;
 
   onMount(() => {
     unsubscribeProgress = subscribeProgress(Events, (data) => {
-      progress = data;
+      if (isProcessing) progress = data;
     }, 'parse:progress');
   });
 
@@ -26,6 +28,7 @@
   });
 
   async function selectSource() {
+    if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
       if (dir) sourceDir = dir;
@@ -35,6 +38,7 @@
   }
 
   async function selectTarget() {
+    if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
       if (dir) targetDir = dir;
@@ -44,11 +48,14 @@
   }
 
   async function startParse() {
+    if (isDisabled) return;
+
     if (!sourceDir || !targetDir) {
       error = 'Please select both source and target directories';
       return;
     }
 
+    if (!activeOperation.tryStart('parse')) return;
     isProcessing = true;
     error = '';
     success = false;
@@ -68,10 +75,13 @@
       error = err.toString();
     } finally {
       isProcessing = false;
+      activeOperation.finish('parse');
     }
   }
 
   $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
+  $: anotherOperationActive = isOtherOperationActive($activeOperation, 'parse');
+  $: isDisabled = isProcessing || anotherOperationActive;
 </script>
 
 <div class="parse">
@@ -85,7 +95,7 @@
       <label for="source">Source Directory</label>
       <div class="dir-input">
         <input type="text" id="source" bind:value={sourceDir} readonly placeholder="Select source directory..." />
-        <button on:click={selectSource} disabled={isProcessing}>Browse</button>
+        <button on:click={selectSource} disabled={isDisabled}>Browse</button>
       </div>
     </div>
 
@@ -93,13 +103,13 @@
       <label for="target">Target Directory</label>
       <div class="dir-input">
         <input type="text" id="target" bind:value={targetDir} readonly placeholder="Select target directory..." />
-        <button on:click={selectTarget} disabled={isProcessing}>Browse</button>
+        <button on:click={selectTarget} disabled={isDisabled}>Browse</button>
       </div>
     </div>
 
     <div class="form-group">
       <label>
-        <input type="checkbox" bind:checked={compressJPEGs} disabled={isProcessing} />
+        <input type="checkbox" bind:checked={compressJPEGs} disabled={isDisabled} />
         Compress JPEG images
       </label>
     </div>
@@ -107,17 +117,17 @@
     {#if compressJPEGs}
       <div class="form-group">
         <label for="quality">JPEG Quality (1-100)</label>
-        <input type="number" id="quality" bind:value={jpegQuality} min="1" max="100" disabled={isProcessing} />
+        <input type="number" id="quality" bind:value={jpegQuality} min="1" max="100" disabled={isDisabled} />
       </div>
     {/if}
 
     <div class="form-group">
       <label for="concurrency">Max Concurrency</label>
-      <input type="number" id="concurrency" bind:value={maxConcurrency} min="1" max="500" disabled={isProcessing} />
+      <input type="number" id="concurrency" bind:value={maxConcurrency} min="1" max="500" disabled={isDisabled} />
     </div>
 
-    <button class="btn-primary" on:click={startParse} disabled={isProcessing || !sourceDir || !targetDir}>
-      {isProcessing ? 'Processing...' : 'Start Processing'}
+    <button class="btn-primary" on:click={startParse} disabled={isDisabled || !sourceDir || !targetDir}>
+      {isProcessing ? 'Processing...' : anotherOperationActive ? 'Another operation is in progress...' : 'Start Processing'}
     </button>
   </div>
 
