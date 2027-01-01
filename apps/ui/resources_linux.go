@@ -11,4 +11,5 @@ var resources embed.FS
 
 const platformDir = "linux"
 const platformExt = ""
-const hasLib = true
+const auxDirName = "lib"
+const auxDirRequired = true
