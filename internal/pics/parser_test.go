@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +16,6 @@ import (
 var testParseOptions = ParseOptions{
 	CompressJPEGs:  false, // Disable compression since test files aren't real JPEGs
 	JPEGQuality:    50,
-	TempDirName:    "tmp_image",
 	MaxConcurrency: 100,
 }
 
@@ -434,8 +434,8 @@ func TestDefaultParseOptions(t *testing.T) {
 		t.Errorf("Expected JPEGQuality to be 50, got %d", opts.JPEGQuality)
 	}
 
-	if opts.TempDirName != "tmp_image" {
-		t.Errorf("Expected TempDirName to be 'tmp_image', got %s", opts.TempDirName)
+	if opts.TempDir != "" {
+		t.Errorf("Expected TempDir to be empty by default, got %q", opts.TempDir)
 	}
 
 	if opts.MaxConcurrency != 100 {
@@ -1063,4 +1063,133 @@ func TestMediaParser_Parse_CollidingSubdirNamesPreserved(t *testing.T) {
 			t.Errorf("Expected live MOV payload %q to survive without overwrite", payload)
 		}
 	}
+}
+
+type stagingSpyOrganiser struct {
+	inner          FileOrganiser
+	seenStagingDir string
+	stagingExisted bool
+}
+
+func (s *stagingSpyOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan chan<- ProgressEvent) error {
+	s.seenStagingDir = sourceDir
+	if info, err := os.Stat(sourceDir); err == nil && info.IsDir() {
+		s.stagingExisted = true
+	}
+	return s.inner.OrganiseByDate(sourceDir, targetDir, progressChan)
+}
+
+func (s *stagingSpyOrganiser) OrganiseVideosAndRenameImages(targetDir string, progressChan chan<- ProgressEvent) error {
+	return s.inner.OrganiseVideosAndRenameImages(targetDir, progressChan)
+}
+
+func TestMediaParser_Parse_StagingTempDirectory(t *testing.T) {
+	t.Run("defaults to hidden sibling next to targetDir and cleans up", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+		testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+		createMediaFile(t, sourceDir, "photo.jpg", testDate)
+
+		et := createTestExiftool(t)
+		spy := &stagingSpyOrganiser{inner: NewFileOrganiser(et)}
+		p := NewMediaParser("", spy, NewExifWriter(et))
+
+		if err := p.Parse(sourceDir, targetDir, testParseOptions); err != nil {
+			t.Fatalf("Expected Parse to succeed, got: %v", err)
+		}
+		if !spy.stagingExisted {
+			t.Fatal("Expected staging directory to exist during OrganiseByDate")
+		}
+		wantParent := filepath.Dir(resolveDirPath(targetDir))
+		if gotParent := filepath.Dir(spy.seenStagingDir); gotParent != wantParent {
+			t.Errorf("Expected staging directory parent %q (sibling of targetDir), got %q", wantParent, gotParent)
+		}
+		if base := filepath.Base(spy.seenStagingDir); !strings.HasPrefix(base, ".pics-tmp-") {
+			t.Errorf("Expected hidden .pics-tmp-* staging directory name, got %q", base)
+		}
+		if _, err := os.Stat(spy.seenStagingDir); !os.IsNotExist(err) {
+			t.Errorf("Expected staging directory %s to be removed after Parse, stat err: %v", spy.seenStagingDir, err)
+		}
+		assertMediaFileExists(t, filepath.Join(targetDir, "2023 06 June 15", "2023_06_June_15_00001.jpg"))
+	})
+
+	t.Run("honours custom TempDir override including targetDir itself", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+		customStaging := createSubdir(t, tmpDir, "custom_staging")
+		testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+		createMediaFile(t, sourceDir, "photo.jpg", testDate)
+
+		et := createTestExiftool(t)
+		spy := &stagingSpyOrganiser{inner: NewFileOrganiser(et)}
+		p := NewMediaParser("", spy, NewExifWriter(et))
+
+		opts := testParseOptions
+		opts.TempDir = customStaging
+		if err := p.Parse(sourceDir, targetDir, opts); err != nil {
+			t.Fatalf("Expected Parse with custom TempDir to succeed, got: %v", err)
+		}
+		wantParent := resolveDirPath(customStaging)
+		if gotParent := filepath.Dir(spy.seenStagingDir); gotParent != wantParent {
+			t.Errorf("Expected staging directory parent %q, got %q", wantParent, gotParent)
+		}
+		if _, err := os.Stat(spy.seenStagingDir); !os.IsNotExist(err) {
+			t.Errorf("Expected custom staging directory %s to be cleaned up, stat err: %v", spy.seenStagingDir, err)
+		}
+
+		// Also verify setting TempDir to targetDir itself works cleanly (hidden dir skipped)
+		sourceDir2, targetDir2 := createSourceAndTarget(t, t.TempDir())
+		createMediaFile(t, sourceDir2, "photo2.jpg", testDate)
+		opts2 := testParseOptions
+		opts2.TempDir = targetDir2
+		if err := p.Parse(sourceDir2, targetDir2, opts2); err != nil {
+			t.Fatalf("Expected Parse with TempDir == targetDir to succeed, got: %v", err)
+		}
+		assertMediaFileExists(t, filepath.Join(targetDir2, "2023 06 June 15", "2023_06_June_15_00001.jpg"))
+	})
+
+	t.Run("rejects invalid or overlapping custom TempDir", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+		nestedInSource := createSubdir(t, sourceDir, "nested")
+		regularFile := filepath.Join(tmpDir, "not_a_dir")
+		if err := os.WriteFile(regularFile, []byte("x"), 0644); err != nil {
+			t.Fatalf("Failed to create regular file: %v", err)
+		}
+
+		p := createTestParser(t)
+		for _, badTemp := range []string{
+			"   ",
+			filepath.Join(tmpDir, "missing"),
+			regularFile,
+			sourceDir,
+			nestedInSource,
+		} {
+			opts := testParseOptions
+			opts.TempDir = badTemp
+			if err := p.Parse(sourceDir, targetDir, opts); err == nil {
+				t.Errorf("Expected error for invalid/overlapping TempDir %q, got nil", badTemp)
+			}
+		}
+	})
+
+	t.Run("returns helpful error when staging parent is read-only", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("Skipping chmod 0555 test on Windows or root")
+		}
+		tmpDir := t.TempDir()
+		sourceDir := createSubdir(t, tmpDir, "source")
+		lockedParent := createSubdir(t, tmpDir, "locked_parent")
+		targetDir := createSubdir(t, lockedParent, "target")
+		if err := os.Chmod(lockedParent, 0555); err != nil {
+			t.Fatalf("Failed to chmod locked_parent: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedParent, 0755) })
+
+		p := createTestParser(t)
+		err := p.Parse(sourceDir, targetDir, testParseOptions)
+		if err == nil || !strings.Contains(err.Error(), "--temp-dir") {
+			t.Fatalf("Expected error suggesting --temp-dir when staging parent is read-only, got: %v", err)
+		}
+	})
 }

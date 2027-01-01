@@ -25,7 +25,7 @@ Supports bash, zsh, fish, and powershell.
 The completion script enables tab completion for:
 - Commands (parse, rename, backup, thaw, restore)
 - Per-command flags:
-  - parse: --compress, --rate
+  - parse: --compress, --rate, --temp-dir
   - backup: --max-concurrent
   - thaw: --max-concurrent, --from, --to, --tier, --restore-days
   - restore: --max-concurrent, --from, --to

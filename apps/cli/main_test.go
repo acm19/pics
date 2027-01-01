@@ -291,9 +291,65 @@ func TestRunParseValidation(t *testing.T) {
 	t.Run("non-existent source directory rejected before exiftool", func(t *testing.T) {
 		parseFlags.compressJPEGs = false
 		parseFlags.jpegQuality = 0
+		parseFlags.tempDir = ""
 		err := runParse(parseCmd, []string{filepath.Join(srcDir, "missing"), dstDir})
 		if err == nil || !strings.Contains(err.Error(), "directory validation failed") {
 			t.Errorf("expected directory validation error, got: %v", err)
+		}
+	})
+
+	t.Run("invalid --temp-dir rejected before exiftool", func(t *testing.T) {
+		t.Cleanup(func() {
+			parseFlags.tempDir = ""
+			if f := parseCmd.Flags().Lookup("temp-dir"); f != nil {
+				f.Changed = false
+			}
+		})
+
+		parseFlags.compressJPEGs = false
+		parseFlags.jpegQuality = 50
+
+		nestedInSrc := filepath.Join(srcDir, "nested")
+		if err := os.MkdirAll(nestedInSrc, 0755); err != nil {
+			t.Fatalf("failed to create nested source dir: %v", err)
+		}
+		regularFile := filepath.Join(t.TempDir(), "not_a_dir")
+		if err := os.WriteFile(regularFile, []byte("x"), 0644); err != nil {
+			t.Fatalf("failed to create regular file: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			val     string
+			changed bool
+		}{
+			{name: "missing path", val: filepath.Join(srcDir, "no-such-temp")},
+			{name: "regular file", val: regularFile},
+			{name: "equal to sourceDir", val: srcDir},
+			{name: "nested inside sourceDir", val: nestedInSrc},
+			{name: "whitespace only", val: "   "},
+			{name: "explicitly blank flag", val: "", changed: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				parseFlags.tempDir = tc.val
+				if f := parseCmd.Flags().Lookup("temp-dir"); f != nil {
+					f.Changed = tc.changed
+				}
+				err := runParse(parseCmd, []string{srcDir, dstDir})
+				if err == nil || !strings.Contains(err.Error(), "--temp-dir") {
+					t.Errorf("expected --temp-dir validation error for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("parse command exposes --temp-dir flag", func(t *testing.T) {
+		flag := parseCmd.Flags().Lookup("temp-dir")
+		if flag == nil {
+			t.Fatal("expected parse command to register --temp-dir flag")
+		}
+		if flag.DefValue != "" {
+			t.Errorf("expected --temp-dir default to be empty, got %q", flag.DefValue)
 		}
 	})
 }
@@ -304,6 +360,7 @@ func TestRunParseIncrementalFileCount(t *testing.T) {
 
 	parseFlags.compressJPEGs = false
 	parseFlags.jpegQuality = 50
+	parseFlags.tempDir = ""
 
 	t.Run("empty source with pre-existing target files", func(t *testing.T) {
 		srcDir := t.TempDir()
@@ -319,6 +376,18 @@ func TestRunParseIncrementalFileCount(t *testing.T) {
 
 		if err := runParse(parseCmd, []string{srcDir, dstDir}); err != nil {
 			t.Fatalf("expected incremental parse with pre-existing target files to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("valid --temp-dir override succeeds", func(t *testing.T) {
+		srcDir := t.TempDir()
+		dstDir := t.TempDir()
+		customTmp := t.TempDir()
+		parseFlags.tempDir = customTmp
+		t.Cleanup(func() { parseFlags.tempDir = "" })
+
+		if err := runParse(parseCmd, []string{srcDir, dstDir}); err != nil {
+			t.Fatalf("expected parse with valid --temp-dir to succeed, got: %v", err)
 		}
 	})
 
