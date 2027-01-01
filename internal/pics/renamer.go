@@ -77,6 +77,10 @@ type FileRenamer interface {
 	//   - int: The number of files that were moved and renamed
 	//   - error: An error if directories cannot be accessed or files cannot be moved
 	MoveAndRenameFilesWithPattern(sourceDir, targetDir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) (int, error)
+
+	// renameFilesWithValidation plans in-place renames, runs validate before mutating any files,
+	// and executes the rename plan if validation succeeds.
+	renameFilesWithValidation(dir, baseName string, filter fileFilter, validate func([]RenamedFile) error, progressChan chan<- ProgressEvent) ([]RenamedFile, error)
 }
 
 // fileRenamer implements the FileRenamer interface
@@ -97,19 +101,23 @@ func NewFileRenamer(et *exiftool.Exiftool) FileRenamer {
 
 // RenameFilesWithPattern renames files in a directory based on a filter and naming pattern
 func (r *fileRenamer) RenameFilesWithPattern(dir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) (int, error) {
-	renamed, err := r.renameFilesWithPatternInDir(dir, dir, baseName, filter, progressChan)
+	renamed, err := r.renameFilesWithPatternInDir(dir, dir, baseName, filter, nil, progressChan)
 	return len(renamed), err
 }
 
 // RenameFilesWithPatternMapping renames files in a directory and returns the old-to-new path mapping
 func (r *fileRenamer) RenameFilesWithPatternMapping(dir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) ([]RenamedFile, error) {
-	return r.renameFilesWithPatternInDir(dir, dir, baseName, filter, progressChan)
+	return r.renameFilesWithPatternInDir(dir, dir, baseName, filter, nil, progressChan)
 }
 
 // MoveAndRenameFilesWithPattern moves files to a target directory and renames them
 func (r *fileRenamer) MoveAndRenameFilesWithPattern(sourceDir, targetDir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) (int, error) {
-	renamed, err := r.renameFilesWithPatternInDir(sourceDir, targetDir, baseName, filter, progressChan)
+	renamed, err := r.renameFilesWithPatternInDir(sourceDir, targetDir, baseName, filter, nil, progressChan)
 	return len(renamed), err
+}
+
+func (r *fileRenamer) renameFilesWithValidation(dir, baseName string, filter fileFilter, validate func([]RenamedFile) error, progressChan chan<- ProgressEvent) ([]RenamedFile, error) {
+	return r.renameFilesWithPatternInDir(dir, dir, baseName, filter, validate, progressChan)
 }
 
 // fileWithDate holds a file path, its extracted date, and a stable tie-breaker sort key
@@ -180,8 +188,9 @@ func verifyNoTargetCollisions(plan []RenamedFile) error {
 	return nil
 }
 
-// renameFilesWithPatternInDir is the internal implementation
-func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) ([]RenamedFile, error) {
+// planRenames scans sourceDir, sorts matching files chronologically, and computes their planned target paths
+// without mutating any files on disk.
+func (r *fileRenamer) planRenames(sourceDir, targetDir, baseName string, filter fileFilter) ([]RenamedFile, error) {
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read directory: %w", err)
@@ -216,16 +225,8 @@ func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName
 		}
 	}
 
-	// Nothing to rename
 	if len(filesWithDates) == 0 {
 		return nil, nil
-	}
-
-	// Create target directory only if there are files to move
-	if sourceDir != targetDir {
-		if err := os.MkdirAll(targetDir, 0755); err != nil {
-			return nil, fmt.Errorf("failed to create target directory: %w", err)
-		}
 	}
 
 	// Sort files by date (oldest first), then by original filename metadata (or current filename) if dates are equal
@@ -248,17 +249,45 @@ func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName
 			NewPath: filepath.Join(targetDir, newFileName),
 		}
 	}
+	return plan, nil
+}
+
+// renameFilesWithPatternInDir is the internal implementation
+func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName string, filter fileFilter, validate func([]RenamedFile) error, progressChan chan<- ProgressEvent) ([]RenamedFile, error) {
+	plan, err := r.planRenames(sourceDir, targetDir, baseName, filter)
+	if err != nil {
+		return nil, err
+	}
+
+	// Nothing to rename
+	if len(plan) == 0 {
+		return nil, nil
+	}
+
 	if err := verifyNoTargetCollisions(plan); err != nil {
 		return nil, err
 	}
 
+	if validate != nil {
+		if err := validate(plan); err != nil {
+			return nil, err
+		}
+	}
+
+	// Create target directory only if there are files to move
+	if sourceDir != targetDir {
+		if err := os.MkdirAll(targetDir, 0755); err != nil {
+			return nil, fmt.Errorf("failed to create target directory: %w", err)
+		}
+	}
+
 	// Two-phase rename to avoid overwrites when reordering files (or recovering from leftover temp files)
-	totalFiles := len(filesWithDates)
+	totalFiles := len(plan)
 	tempPaths := make([]string, totalFiles)
 	runID := time.Now().UnixNano()
 
 	// Phase 1: Write EXIF and rename to temporary names
-	for i, fileData := range filesWithDates {
+	for i, planned := range plan {
 		if progressChan != nil {
 			select {
 			case progressChan <- ProgressEvent{
@@ -266,42 +295,33 @@ func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName
 				Current: i + 1,
 				Total:   totalFiles,
 				Message: fmt.Sprintf("Preparing file %d of %d", i+1, totalFiles),
-				File:    fileData.path,
+				File:    planned.OldPath,
 			}:
 			default:
 				logger.Debug("Progress event dropped (channel full)", "stage", "renaming")
 			}
 		}
 
-		originalName := filepath.Base(fileData.path)
-		if _, err := r.exifWriter.WriteOriginalFileNameIfMissing(fileData.path, originalName); err != nil {
-			logger.Warn("Failed to write OriginalFileName to EXIF", "file", fileData.path, "error", err)
+		originalName := filepath.Base(planned.OldPath)
+		if _, err := r.exifWriter.WriteOriginalFileNameIfMissing(planned.OldPath, originalName); err != nil {
+			logger.Warn("Failed to write OriginalFileName to EXIF", "file", planned.OldPath, "error", err)
 		}
 
-		tempName := fmt.Sprintf("%s%d_%05d%s", tmpRenamePrefix, runID, i, filepath.Ext(fileData.path))
+		tempName := fmt.Sprintf("%s%d_%05d%s", tmpRenamePrefix, runID, i, filepath.Ext(planned.OldPath))
 		tempPath := filepath.Join(targetDir, tempName)
 
-		if err := os.Rename(fileData.path, tempPath); err != nil {
-			return nil, fmt.Errorf("failed to rename %s to temp: %w", fileData.path, err)
+		if err := os.Rename(planned.OldPath, tempPath); err != nil {
+			return nil, fmt.Errorf("failed to rename %s to temp: %w", planned.OldPath, err)
 		}
 		tempPaths[i] = tempPath
 	}
 
 	// Phase 2: Rename from temporary to final names
-	renamed := make([]RenamedFile, totalFiles)
 	for i, tempPath := range tempPaths {
-		ext := strings.ToLower(filepath.Ext(tempPath))
-		newFileName := fmt.Sprintf("%s_%05d%s", baseName, i+1, ext)
-		newFilePath := filepath.Join(targetDir, newFileName)
-
-		if err := os.Rename(tempPath, newFilePath); err != nil {
-			return nil, fmt.Errorf("failed to rename temp to %s: %w", newFilePath, err)
-		}
-		renamed[i] = RenamedFile{
-			OldPath: filesWithDates[i].path,
-			NewPath: newFilePath,
+		if err := os.Rename(tempPath, plan[i].NewPath); err != nil {
+			return nil, fmt.Errorf("failed to rename temp to %s: %w", plan[i].NewPath, err)
 		}
 	}
 
-	return renamed, nil
+	return plan, nil
 }

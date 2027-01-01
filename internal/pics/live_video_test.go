@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -220,4 +221,119 @@ func TestDiscoverAndRenameLiveVideos_InvalidAndErrorPaths(t *testing.T) {
 	if _, err := discoverDirectoryLiveVideos(loopDir, et, ext); err == nil {
 		t.Error("Expected error when stat on live_videos fails with ELOOP")
 	}
+}
+
+func TestRenameImagesAndLiveVideos_CaseInsensitiveOrphanCollisionPreventsImageMutation(t *testing.T) {
+	tmpDir := t.TempDir()
+	liveDir := filepath.Join(tmpDir, liveVideosDirName)
+	if err := os.MkdirAll(liveDir, 0755); err != nil {
+		t.Fatalf("Failed to create live_videos dir: %v", err)
+	}
+
+	// Uppercase .MOV orphan must collide with lowercased target .mov
+	createFile(t, liveDir, "2023_06_June_15_00001.MOV")
+	createFile(t, tmpDir, "2023_06_June_15_00002.heic")
+	createFile(t, liveDir, "2023_06_June_15_00002.mov")
+
+	et := createTestExiftool(t)
+	ext := NewExtensions()
+	err := renameImagesAndLiveVideos(tmpDir, "2023_06_June_15", NewFileRenamer(et), NewExifWriter(et), et, ext, nil, nil)
+	if err == nil {
+		t.Fatal("Expected collision error against uppercase .MOV orphan")
+	}
+
+	// Verify zero image mutations occurred on disk so retry cannot mis-pair with the orphan
+	assertFileExists(t, filepath.Join(tmpDir, "2023_06_June_15_00002.heic"))
+	assertFileNotExists(t, filepath.Join(tmpDir, "2023_06_June_15_00001.heic"))
+	assertFileExists(t, filepath.Join(liveDir, "2023_06_June_15_00001.MOV"))
+	assertFileExists(t, filepath.Join(liveDir, "2023_06_June_15_00002.mov"))
+}
+
+func TestRenameImagesAndLiveVideos_NonDirOrNonMovCollisionPreventsImageMutation(t *testing.T) {
+	t.Run("live_videos path is an existing regular file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		createFile(t, tmpDir, "IMG_0001.HEIC")
+		createFile(t, tmpDir, "IMG_0001.MOV")
+		createFile(t, tmpDir, liveVideosDirName) // regular file blocking live_videos/
+
+		et := createTestExiftool(t)
+		ext := NewExtensions()
+		err := renameImagesAndLiveVideos(tmpDir, "2023_06_June_15", NewFileRenamer(et), NewExifWriter(et), et, ext, nil, nil)
+		if err == nil {
+			t.Fatal("Expected error when live_videos exists as a regular file")
+		}
+		assertFileExists(t, filepath.Join(tmpDir, "IMG_0001.HEIC"))
+		assertFileNotExists(t, filepath.Join(tmpDir, "2023_06_June_15_00001.heic"))
+	})
+
+	t.Run("zero-byte file or subdirectory in live_videos blocks rename", func(t *testing.T) {
+		for _, kind := range []string{"zero_byte", "subdir"} {
+			t.Run(kind, func(t *testing.T) {
+				tmpDir := t.TempDir()
+				liveDir := filepath.Join(tmpDir, liveVideosDirName)
+				if err := os.MkdirAll(liveDir, 0755); err != nil {
+					t.Fatalf("Failed to create live_videos dir: %v", err)
+				}
+				blocker := filepath.Join(liveDir, "2023_06_June_15_00001.MOV")
+				if kind == "zero_byte" {
+					if err := os.WriteFile(blocker, []byte{}, 0644); err != nil {
+						t.Fatalf("Failed to create 0-byte blocker: %v", err)
+					}
+				} else {
+					if err := os.MkdirAll(blocker, 0755); err != nil {
+						t.Fatalf("Failed to create subdir blocker: %v", err)
+					}
+				}
+
+				createFile(t, tmpDir, "IMG_0001.HEIC")
+				createFile(t, tmpDir, "IMG_0001.MOV")
+
+				et := createTestExiftool(t)
+				ext := NewExtensions()
+				err := renameImagesAndLiveVideos(tmpDir, "2023_06_June_15", NewFileRenamer(et), NewExifWriter(et), et, ext, nil, nil)
+				if err == nil {
+					t.Fatalf("Expected collision error for %s blocker in live_videos", kind)
+				}
+				assertFileExists(t, filepath.Join(tmpDir, "IMG_0001.HEIC"))
+				assertFileNotExists(t, filepath.Join(tmpDir, "2023_06_June_15_00001.heic"))
+			})
+		}
+	})
+}
+
+func TestBuildLiveVideoMoves_LiveVideosDirStatAndReadErrors(t *testing.T) {
+	t.Run("Lstat error when live_videos parent is a regular file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		notADir := createFile(t, tmpDir, "not_a_dir")
+		heicPath := createFile(t, tmpDir, "IMG_0001.HEIC")
+		movPath := createFile(t, tmpDir, "IMG_0001.MOV")
+		plan := []RenamedFile{{OldPath: heicPath, NewPath: filepath.Join(tmpDir, "2023_06_June_15_00001.heic")}}
+		pairing := &liveVideoPairing{heicToLiveMov: map[string]string{heicPath: movPath}}
+		if _, err := buildLiveVideoMoves(plan, pairing, filepath.Join(notADir, liveVideosDirName)); err == nil {
+			t.Fatal("Expected error when inspecting live_videos path fails with ENOTDIR")
+		}
+	})
+
+	t.Run("ReadDir error on unreadable live_videos directory", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("Skipping chmod 0000 test on Windows or root")
+		}
+		tmpDir := t.TempDir()
+		liveDir := filepath.Join(tmpDir, liveVideosDirName)
+		if err := os.MkdirAll(liveDir, 0755); err != nil {
+			t.Fatalf("Failed to create live_videos dir: %v", err)
+		}
+		if err := os.Chmod(liveDir, 0000); err != nil {
+			t.Fatalf("Failed to chmod live_videos dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(liveDir, 0755) })
+
+		heicPath := createFile(t, tmpDir, "IMG_0001.HEIC")
+		movPath := createFile(t, tmpDir, "IMG_0001.MOV")
+		plan := []RenamedFile{{OldPath: heicPath, NewPath: filepath.Join(tmpDir, "2023_06_June_15_00001.heic")}}
+		pairing := &liveVideoPairing{heicToLiveMov: map[string]string{heicPath: movPath}}
+		if _, err := buildLiveVideoMoves(plan, pairing, liveDir); err == nil {
+			t.Fatal("Expected error when reading unreadable live_videos directory")
+		}
+	})
 }
