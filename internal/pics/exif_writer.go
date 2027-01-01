@@ -74,13 +74,15 @@ func (w *exifWriter) writeOriginalFileName(filePath, value string) (bool, error)
 		return false, nil
 	}
 
-	// Check if the field already exists
-	fileInfos := w.et.ExtractMetadata(filePath)
-	if len(fileInfos) > 0 && fileInfos[0].Err == nil {
-		if _, err := fileInfos[0].GetString(ExifOriginalFileName); err == nil {
-			logger.Debug("OriginalFileName already exists, skipping", "file", filepath.Base(filePath))
-			return false, nil
-		}
+	// Check if the field already exists; fail closed on read errors so an existing
+	// OriginalFileName is never overwritten when metadata inspection fails.
+	existing, err := readOriginalFileName(w.et.ExtractMetadata(filePath), filePath)
+	if err != nil {
+		return false, err
+	}
+	if existing != "" {
+		logger.Info("OriginalFileName already exists, skipping", "file", filepath.Base(filePath))
+		return false, nil
 	}
 
 	// Use exiftool command-line to write the tag
@@ -101,4 +103,24 @@ func (w *exifWriter) writeOriginalFileName(filePath, value string) (bool, error)
 
 	logger.Debug("Wrote OriginalFileName to metadata", "value", value)
 	return true, nil
+}
+
+// readOriginalFileName inspects extracted metadata and returns the trimmed OriginalFileName
+// if present, empty string if absent/blank, or an error if metadata extraction failed.
+func readOriginalFileName(fileInfos []exiftool.FileMetadata, filePath string) (string, error) {
+	if len(fileInfos) == 0 {
+		return "", fmt.Errorf("failed to inspect metadata for %s: no metadata returned", filepath.Base(filePath))
+	}
+	if fileInfos[0].Err != nil {
+		return "", fmt.Errorf("failed to inspect metadata for %s: %w", filepath.Base(filePath), fileInfos[0].Err)
+	}
+	raw, found := fileInfos[0].Fields[ExifOriginalFileName]
+	if !found || raw == nil {
+		return "", nil
+	}
+	existing, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("failed to read %s for %s: unexpected type %T", ExifOriginalFileName, filepath.Base(filePath), raw)
+	}
+	return strings.TrimSpace(existing), nil
 }
