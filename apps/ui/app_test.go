@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -388,7 +389,7 @@ func TestApp_ConcurrentOperationRejectedAndShutdownSafe(t *testing.T) {
 	if err := app.Parse(ParseOptions{SourceDir: srcDir, TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Fatalf("Expected shutdown error when starting Parse after shutdown, got: %v", err)
 	}
-	if err := app.Rename(RenameOptions{Directory: srcDir, NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "shutting down") {
+	if _, err := app.Rename(RenameOptions{Directory: srcDir, NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Fatalf("Expected shutdown error when starting Rename after shutdown, got: %v", err)
 	}
 }
@@ -398,7 +399,7 @@ func TestApp_NilExiftoolRejectedBeforeShutdown(t *testing.T) {
 	if err := app.Parse(ParseOptions{SourceDir: t.TempDir(), TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
 		t.Fatalf("Expected exiftool unavailable error from Parse, got: %v", err)
 	}
-	if err := app.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
+	if _, err := app.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
 		t.Fatalf("Expected exiftool unavailable error from Rename, got: %v", err)
 	}
 }
@@ -494,19 +495,19 @@ func TestApp_LifecycleErrorsAndGuards(t *testing.T) {
 	if err := app.Parse(ParseOptions{SourceDir: filepath.Join(t.TempDir(), "missing"), TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil {
 		t.Fatal("Expected Parse to fail for missing source directory")
 	}
-	if err := app.Rename(RenameOptions{Directory: filepath.Join(t.TempDir(), "missing"), NewName: "trip"}); err == nil {
+	if _, err := app.Rename(RenameOptions{Directory: filepath.Join(t.TempDir(), "missing"), NewName: "trip"}); err == nil {
 		t.Fatal("Expected Rename to fail for missing directory")
 	}
 	renameDir := filepath.Join(t.TempDir(), "2024 01 January 01")
 	if err := os.MkdirAll(renameDir, 0755); err != nil {
 		t.Fatalf("Failed to create rename test dir: %v", err)
 	}
-	if err := app.Rename(RenameOptions{Directory: renameDir, NewName: "Holiday"}); err != nil {
+	if _, err := app.Rename(RenameOptions{Directory: renameDir, NewName: "Holiday"}); err != nil {
 		t.Fatalf("Expected Rename to succeed, got: %v", err)
 	}
 
 	app.renamer = nil
-	if err := app.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "directory renamer is not available") {
+	if _, err := app.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "directory renamer is not available") {
 		t.Fatalf("Expected nil renamer error, got: %v", err)
 	}
 
@@ -521,4 +522,470 @@ func TestApp_LifecycleErrorsAndGuards(t *testing.T) {
 		t.Fatalf("Second ServiceShutdown returned unexpected error: %v", err)
 	}
 	app.emitProgress(eventProgress, "parse", pics.ProgressEvent{Stage: "after-shutdown"})
+}
+
+type fakeRenamer struct {
+	calledDir     string
+	calledNewName string
+	err           error
+}
+
+func (f *fakeRenamer) RenameDirectory(directory, newName string) error {
+	f.calledDir = directory
+	f.calledNewName = newName
+	return f.err
+}
+
+type emittedEvent struct {
+	name string
+	data map[string]any
+}
+
+func newTestAppWithInvalidExiftool(t *testing.T) *App {
+	t.Helper()
+	tmpDir := t.TempDir()
+	app := NewApp(filepath.Join(tmpDir, "missing-exiftool"), filepath.Join(tmpDir, "missing-jpegoptim"))
+	app.emitEvent = func(string, any) {}
+	return app
+}
+
+func newTestAppWithRealExiftool(t *testing.T) *App {
+	t.Helper()
+	app := newTestAppWithAvailableExiftool(t)
+	app.emitEvent = func(string, any) {}
+	return app
+}
+
+func TestApp_ParseValidation(t *testing.T) {
+	app := newTestAppWithRealExiftool(t)
+	validSrc := t.TempDir()
+	validDst := t.TempDir()
+
+	filePath := filepath.Join(validSrc, "not-a-dir.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0600); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		opts    ParseOptions
+		wantErr string
+	}{
+		{
+			name:    "empty source directory",
+			opts:    ParseOptions{SourceDir: "   ", TargetDir: validDst, JPEGQuality: 50, MaxConcurrency: 10},
+			wantErr: "source directory is required",
+		},
+		{
+			name:    "missing source directory",
+			opts:    ParseOptions{SourceDir: filepath.Join(validSrc, "missing"), TargetDir: validDst, JPEGQuality: 50, MaxConcurrency: 10},
+			wantErr: "source directory does not exist",
+		},
+		{
+			name:    "source path is file",
+			opts:    ParseOptions{SourceDir: filePath, TargetDir: validDst, JPEGQuality: 50, MaxConcurrency: 10},
+			wantErr: "source path is not a directory",
+		},
+		{
+			name:    "empty target directory",
+			opts:    ParseOptions{SourceDir: validSrc, TargetDir: "", JPEGQuality: 50, MaxConcurrency: 10},
+			wantErr: "target directory is required",
+		},
+		{
+			name:    "target path is file",
+			opts:    ParseOptions{SourceDir: validSrc, TargetDir: filePath, JPEGQuality: 50, MaxConcurrency: 10},
+			wantErr: "target path is not a directory",
+		},
+		{
+			name:    "JPEG quality too low when compressing",
+			opts:    ParseOptions{SourceDir: validSrc, TargetDir: validDst, CompressJPEGs: true, JPEGQuality: 0, MaxConcurrency: 10},
+			wantErr: "JPEG quality must be between 1 and 100",
+		},
+		{
+			name:    "JPEG quality too high when compressing",
+			opts:    ParseOptions{SourceDir: validSrc, TargetDir: validDst, CompressJPEGs: true, JPEGQuality: 101, MaxConcurrency: 10},
+			wantErr: "JPEG quality must be between 1 and 100",
+		},
+		{
+			name:    "negative JPEG quality when not compressing",
+			opts:    ParseOptions{SourceDir: validSrc, TargetDir: validDst, CompressJPEGs: false, JPEGQuality: -1, MaxConcurrency: 10},
+			wantErr: "JPEG quality must be between 1 and 100",
+		},
+		{
+			name:    "concurrency below minimum",
+			opts:    ParseOptions{SourceDir: validSrc, TargetDir: validDst, CompressJPEGs: false, MaxConcurrency: 0},
+			wantErr: "max concurrency must be between 1 and 500",
+		},
+		{
+			name:    "concurrency above maximum",
+			opts:    ParseOptions{SourceDir: validSrc, TargetDir: validDst, CompressJPEGs: false, MaxConcurrency: 501},
+			wantErr: "max concurrency must be between 1 and 500",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := app.Parse(tc.opts)
+			if err == nil {
+				t.Fatalf("Expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Expected error containing %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		lockedParent := filepath.Join(t.TempDir(), "locked")
+		child := filepath.Join(lockedParent, "child")
+		if err := os.MkdirAll(child, 0700); err != nil {
+			t.Fatalf("Failed to create locked dir: %v", err)
+		}
+		if err := os.Chmod(lockedParent, 0000); err != nil {
+			t.Fatalf("Failed to chmod lockedParent: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedParent, 0700) })
+
+		if _, err := validateExistingDir(child, "source"); err == nil || !strings.Contains(err.Error(), "cannot access source directory") {
+			t.Errorf("Expected permission error distinguishing EACCES from ErrNotExist, got: %v", err)
+		}
+	}
+}
+
+func TestApp_BackupValidationAndTrimming(t *testing.T) {
+	app := newTestAppWithInvalidExiftool(t)
+	srcDir := t.TempDir()
+
+	if err := app.Backup(BackupOptions{SourceDir: "", Bucket: "my-bucket"}); err == nil {
+		t.Fatal("Expected error for empty source directory")
+	}
+	if err := app.Backup(BackupOptions{SourceDir: srcDir, Bucket: "   "}); err == nil {
+		t.Fatal("Expected error for blank bucket name")
+	}
+
+	var gotBucket string
+	var gotSource string
+	var events []emittedEvent
+	var mu sync.Mutex
+
+	app.emitEvent = func(name string, data any) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, emittedEvent{name: name, data: data.(map[string]any)})
+	}
+	app.newBackup = func(ctx context.Context) (pics.Backup, error) {
+		return &fakeBackup{
+			backupFn: func(ctx context.Context, sourceDir, bucket string, maxConcurrent int, progressChan chan<- pics.ProgressEvent) error {
+				gotSource = sourceDir
+				gotBucket = bucket
+				progressChan <- pics.ProgressEvent{
+					Stage:   "backing up",
+					Current: 1,
+					Total:   1,
+					Message: "Backing up directory 1 of 1",
+					File:    "2025 01 January 01",
+				}
+				return nil
+			},
+		}, nil
+	}
+
+	if err := app.Backup(BackupOptions{SourceDir: srcDir, Bucket: "  pics-bucket  "}); err != nil {
+		t.Fatalf("Expected Backup to succeed, got: %v", err)
+	}
+	if gotBucket != "pics-bucket" {
+		t.Errorf("Expected trimmed bucket %q, got %q", "pics-bucket", gotBucket)
+	}
+	if gotSource != srcDir {
+		t.Errorf("Expected source %q, got %q", srcDir, gotSource)
+	}
+
+	// Progress events must already be flushed before Backup returns.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("Expected 1 flushed progress event before return, got %d", len(events))
+	}
+	if events[0].name != eventProgress {
+		t.Errorf("Expected event name %q, got %q", eventProgress, events[0].name)
+	}
+	if events[0].data["operation"] != "backup" {
+		t.Errorf("Expected operation %q, got %v", "backup", events[0].data["operation"])
+	}
+}
+
+func TestApp_RestoreValidationAndDateRange(t *testing.T) {
+	app := newTestAppWithInvalidExiftool(t)
+	targetDir := t.TempDir()
+
+	invalidCases := []struct {
+		name    string
+		opts    RestoreOptions
+		wantErr string
+	}{
+		{
+			name:    "blank bucket",
+			opts:    RestoreOptions{Bucket: "  ", TargetDir: targetDir},
+			wantErr: "S3 bucket name is required",
+		},
+		{
+			name:    "missing target directory",
+			opts:    RestoreOptions{Bucket: "bucket", TargetDir: filepath.Join(targetDir, "missing")},
+			wantErr: "target directory does not exist",
+		},
+		{
+			name:    "invalid FROM filter format",
+			opts:    RestoreOptions{Bucket: "bucket", TargetDir: targetDir, FromFilter: "13/2024"},
+			wantErr: "invalid FROM filter",
+		},
+		{
+			name:    "invalid TO filter format",
+			opts:    RestoreOptions{Bucket: "bucket", TargetDir: targetDir, ToFilter: "bad"},
+			wantErr: "invalid TO filter",
+		},
+		{
+			name:    "FROM year after TO year",
+			opts:    RestoreOptions{Bucket: "bucket", TargetDir: targetDir, FromFilter: "2025", ToFilter: "2024"},
+			wantErr: "invalid date range",
+		},
+		{
+			name:    "FROM month after TO month in same year",
+			opts:    RestoreOptions{Bucket: "bucket", TargetDir: targetDir, FromFilter: "07/2024", ToFilter: "06/2024"},
+			wantErr: "invalid date range",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := app.Restore(tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	var gotBucket string
+	var gotFilter pics.RestoreFilter
+	var events []emittedEvent
+	var mu sync.Mutex
+	app.emitEvent = func(name string, data any) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, emittedEvent{name: name, data: data.(map[string]any)})
+	}
+	app.newBackup = func(ctx context.Context) (pics.Backup, error) {
+		return &fakeBackup{
+			restoreFn: func(ctx context.Context, bucket, dir string, filter pics.RestoreFilter, maxConcurrent int, progressChan chan<- pics.ProgressEvent) error {
+				gotBucket = bucket
+				gotFilter = filter
+				progressChan <- pics.ProgressEvent{Stage: "restoring", Current: 1, Total: 1}
+				return nil
+			},
+		}, nil
+	}
+
+	if err := app.Restore(RestoreOptions{
+		Bucket:     " archive-bucket ",
+		TargetDir:  targetDir,
+		FromFilter: "06/2024",
+		ToFilter:   "2024",
+	}); err != nil {
+		t.Fatalf("Expected valid Restore to succeed, got: %v", err)
+	}
+	if gotBucket != "archive-bucket" {
+		t.Errorf("Expected trimmed bucket %q, got %q", "archive-bucket", gotBucket)
+	}
+	if gotFilter.FromYear != 2024 || gotFilter.FromMonth != 6 || gotFilter.ToYear != 2024 || gotFilter.ToMonth != 0 {
+		t.Errorf("Unexpected parsed filter: %+v", gotFilter)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("Expected 1 flushed restore progress event, got %d", len(events))
+	}
+	if events[0].name != eventProgress || events[0].data["operation"] != "restore" {
+		t.Errorf("Unexpected restore progress event: %+v", events[0])
+	}
+}
+
+func TestApp_RenameReturnsUpdatedPathAndAllowsClearingSuffix(t *testing.T) {
+	app := newTestAppWithRealExiftool(t)
+	renamer := &fakeRenamer{}
+	app.renamer = renamer
+
+	parentDir := t.TempDir()
+	datedDir := filepath.Join(parentDir, "2024 01 January 15 holiday")
+	if err := os.MkdirAll(datedDir, 0700); err != nil {
+		t.Fatalf("Failed to create dated directory: %v", err)
+	}
+
+	// Reject path separators, NUL bytes, and dot names in newName
+	for _, badName := range []string{"../escape", `a\b`, "bad\x00name", ".", ".."} {
+		if _, err := app.Rename(RenameOptions{Directory: datedDir, NewName: badName}); err == nil {
+			t.Errorf("Expected error for invalid newName %q", badName)
+		}
+	}
+
+	// Rename with multi-space suffix normalises internal whitespace
+	updated, err := app.Rename(RenameOptions{Directory: datedDir, NewName: "  Summer\t\tTrip  "})
+	if err != nil {
+		t.Fatalf("Expected Rename to succeed, got: %v", err)
+	}
+	wantWithSuffix := filepath.Join(parentDir, "2024 01 January 15 Summer Trip")
+	if updated != wantWithSuffix {
+		t.Errorf("Expected updated path %q, got %q", wantWithSuffix, updated)
+	}
+	if renamer.calledNewName != "Summer Trip" {
+		t.Errorf("Expected normalised newName %q, got %q", "Summer Trip", renamer.calledNewName)
+	}
+
+	// Clear suffix by passing empty newName
+	cleared, err := app.Rename(RenameOptions{Directory: datedDir, NewName: "   "})
+	if err != nil {
+		t.Fatalf("Expected clearing suffix to succeed, got: %v", err)
+	}
+	wantCleared := filepath.Join(parentDir, "2024 01 January 15")
+	if cleared != wantCleared {
+		t.Errorf("Expected cleared path %q, got %q", wantCleared, cleared)
+	}
+	if renamer.calledNewName != "" {
+		t.Errorf("Expected empty newName when clearing suffix, got %q", renamer.calledNewName)
+	}
+
+	// Propagate renamer errors
+	renamer.err = errors.New("target exists")
+	if _, err := app.Rename(RenameOptions{Directory: datedDir, NewName: "conflict"}); err == nil {
+		t.Fatal("Expected error propagated from DirectoryRenamer")
+	}
+}
+
+func TestApp_RenameEndToEndWithRealDirectoryRenamer(t *testing.T) {
+	app := newTestAppWithRealExiftool(t)
+
+	parentDir := t.TempDir()
+	datedDir := filepath.Join(parentDir, "2024 01 January 15 holiday")
+	if err := os.MkdirAll(datedDir, 0700); err != nil {
+		t.Fatalf("Failed to create dated directory: %v", err)
+	}
+	writeMinimalJPEG(t, filepath.Join(datedDir, "holiday_00001.jpg"))
+
+	updatedPath, err := app.Rename(RenameOptions{
+		Directory: datedDir,
+		NewName:   "Summer   Trip",
+	})
+	if err != nil {
+		t.Fatalf("Expected real Rename to succeed, got: %v", err)
+	}
+
+	wantPath := filepath.Join(parentDir, "2024 01 January 15 Summer Trip")
+	if updatedPath != wantPath {
+		t.Fatalf("Expected returned path %q, got %q", wantPath, updatedPath)
+	}
+	if _, err := os.Stat(updatedPath); err != nil {
+		t.Fatalf("Expected renamed directory to exist on disk at %q: %v", updatedPath, err)
+	}
+	if _, err := os.Stat(filepath.Join(updatedPath, "2024_01_January_15_Summer_Trip_00001.jpg")); err != nil {
+		t.Fatalf("Expected renamed image inside %q: %v", updatedPath, err)
+	}
+}
+
+func TestApp_AdditionalErrorAndFallbackBranches(t *testing.T) {
+	t.Run("Parse validates directories and propagates parser errors", func(t *testing.T) {
+		app := newTestAppWithRealExiftool(t)
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		validDir := t.TempDir()
+
+		if err := app.Parse(ParseOptions{SourceDir: missing, TargetDir: validDir, MaxConcurrency: 1}); err == nil {
+			t.Fatal("Expected error for missing source directory")
+		}
+		if err := app.Parse(ParseOptions{SourceDir: validDir, TargetDir: missing, MaxConcurrency: 1}); err == nil {
+			t.Fatal("Expected error for missing target directory")
+		}
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			src := t.TempDir()
+			dst := t.TempDir()
+			badFile := filepath.Join(src, "unreadable.jpg")
+			if err := os.WriteFile(badFile, []byte("not-empty"), 0000); err != nil {
+				t.Fatalf("Failed to write unreadable file: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(badFile, 0644) })
+			if err := app.Parse(ParseOptions{SourceDir: src, TargetDir: dst, MaxConcurrency: 1}); err == nil {
+				t.Fatal("Expected Parse to propagate parser error on unreadable source file")
+			}
+		}
+	})
+
+	t.Run("Nil exiftool and nil renamer guards", func(t *testing.T) {
+		invalidApp := newTestAppWithInvalidExiftool(t)
+		if err := invalidApp.Parse(ParseOptions{SourceDir: t.TempDir(), TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
+			t.Fatalf("Expected unavailable exiftool error from Parse, got: %v", err)
+		}
+		if _, err := invalidApp.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
+			t.Fatalf("Expected unavailable exiftool error from Rename, got: %v", err)
+		}
+
+		realApp := newTestAppWithRealExiftool(t)
+		realApp.opMu.Lock()
+		realApp.renamer = nil
+		realApp.opMu.Unlock()
+		if _, err := realApp.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "directory renamer is not available") {
+			t.Fatalf("Expected nil renamer error from Rename, got: %v", err)
+		}
+	})
+
+	t.Run("Backup and Restore propagate createBackup and RestoreDirectories errors", func(t *testing.T) {
+		app := newTestAppWithInvalidExiftool(t)
+		app.newBackup = func(context.Context) (pics.Backup, error) {
+			return nil, errors.New("s3 init failed")
+		}
+		if err := app.Backup(BackupOptions{Bucket: "my-bucket", SourceDir: t.TempDir()}); err == nil || !strings.Contains(err.Error(), "s3 init failed") {
+			t.Fatalf("Expected S3 init error from Backup, got: %v", err)
+		}
+		if err := app.Restore(RestoreOptions{Bucket: "my-bucket", TargetDir: t.TempDir()}); err == nil || !strings.Contains(err.Error(), "s3 init failed") {
+			t.Fatalf("Expected S3 init error from Restore, got: %v", err)
+		}
+
+		app.newBackup = func(context.Context) (pics.Backup, error) {
+			return &fakeBackup{restoreFn: func(context.Context, string, string, pics.RestoreFilter, int, chan<- pics.ProgressEvent) error {
+				return errors.New("restore failed")
+			}}, nil
+		}
+		if err := app.Restore(RestoreOptions{Bucket: "my-bucket", TargetDir: t.TempDir()}); err == nil || !strings.Contains(err.Error(), "restore failed") {
+			t.Fatalf("Expected RestoreDirectories error from Restore, got: %v", err)
+		}
+	})
+
+	t.Run("Rename validates directory, operation state, and short dir names", func(t *testing.T) {
+		app := newTestAppWithRealExiftool(t)
+		if _, err := app.Rename(RenameOptions{Directory: filepath.Join(t.TempDir(), "missing"), NewName: "trip"}); err == nil {
+			t.Fatal("Expected error for missing directory in Rename")
+		}
+
+		app.opMu.Lock()
+		app.shuttingDown = true
+		app.opMu.Unlock()
+		if err := app.Parse(ParseOptions{SourceDir: t.TempDir(), TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil {
+			t.Fatal("Expected error from Parse when shutting down")
+		}
+		if _, err := app.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil {
+			t.Fatal("Expected error from Rename when shutting down")
+		}
+
+		shortPath := filepath.Join(t.TempDir(), "short_dir")
+		if got := computeRenamedDirPath(shortPath, "holiday"); got != shortPath {
+			t.Errorf("Expected computeRenamedDirPath(%q) to return unchanged path, got %q", shortPath, got)
+		}
+	})
+
+	t.Run("defaultEmitEvent skips emission during shutdown or nil ctx", func(t *testing.T) {
+		app := newTestAppWithInvalidExiftool(t)
+		app.emitEvent = nil
+		app.emitProgress(eventProgress, "parse", pics.ProgressEvent{})
+		app.setApplication(newWailsApp(app))
+		app.opMu.Lock()
+		app.shuttingDown = true
+		app.opMu.Unlock()
+		app.emitProgress(eventProgress, "parse", pics.ProgressEvent{})
+	})
 }
