@@ -13,6 +13,7 @@ import (
 const (
 	// ExifOriginalFileName is the metadata field name for storing the original filename
 	ExifOriginalFileName = "OriginalFileName"
+	defaultExiftoolPath  = "exiftool"
 )
 
 // ExifWriter defines the interface for writing metadata
@@ -29,15 +30,27 @@ type ExifWriter interface {
 
 // exifWriter implements the ExifWriter interface
 type exifWriter struct {
-	et         *exiftool.Exiftool
-	extensions Extensions
+	et           *exiftool.Exiftool
+	exiftoolPath string
+	extensions   Extensions
 }
 
-// NewExifWriter creates a new ExifWriter instance
+// NewExifWriter creates a new ExifWriter instance using the default exiftool binary on PATH
 func NewExifWriter(et *exiftool.Exiftool) ExifWriter {
+	return NewExifWriterWithPath(et, "")
+}
+
+// NewExifWriterWithPath creates a new ExifWriter instance using the specified exiftool binary path.
+// An empty path defaults to "exiftool".
+func NewExifWriterWithPath(et *exiftool.Exiftool, exiftoolPath string) ExifWriter {
+	binPath := strings.TrimSpace(exiftoolPath)
+	if binPath == "" {
+		binPath = defaultExiftoolPath
+	}
 	return &exifWriter{
-		et:         et,
-		extensions: NewExtensions(),
+		et:           et,
+		exiftoolPath: binPath,
+		extensions:   NewExtensions(),
 	}
 }
 
@@ -90,7 +103,7 @@ func (w *exifWriter) writeOriginalFileName(filePath, value string) (bool, error)
 	// -P preserves the file modification date/time
 	// -m ignores minor errors (e.g., truncated IFD directories in older files)
 	// -- terminates option parsing so paths starting with '-' are never treated as flags
-	cmd := exec.Command("exiftool",
+	cmd := exec.Command(w.exiftoolPath,
 		"-m",
 		"-"+ExifOriginalFileName+"="+value,
 		"-overwrite_original",

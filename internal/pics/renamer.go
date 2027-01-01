@@ -90,12 +90,17 @@ type fileRenamer struct {
 	exifWriter    ExifWriter
 }
 
-// NewFileRenamer creates a new FileRenamer instance
+// NewFileRenamer creates a new FileRenamer instance using the default exiftool binary on PATH
 func NewFileRenamer(et *exiftool.Exiftool) FileRenamer {
+	return NewFileRenamerWithExiftoolPath(et, "")
+}
+
+// NewFileRenamerWithExiftoolPath creates a new FileRenamer instance using a custom exiftool binary path
+func NewFileRenamerWithExiftoolPath(et *exiftool.Exiftool, exiftoolPath string) FileRenamer {
 	return &fileRenamer{
 		et:            et,
 		dateExtractor: NewFileDateExtractor(et),
-		exifWriter:    NewExifWriter(et),
+		exifWriter:    NewExifWriterWithPath(et, exiftoolPath),
 	}
 }
 

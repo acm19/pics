@@ -574,3 +574,123 @@ func TestExifWriter_EndOfOptionsWithLeadingDashFilename(t *testing.T) {
 		t.Errorf("Expected %s to be %q, got %q", ExifOriginalFileName, "-leading-dash.jpg", got)
 	}
 }
+
+func TestExifWriter_NewExifWriterWithPath_EmptyDefaultsToExiftool(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := createValidJPEG(t, tmpDir, "default_path.jpg")
+
+	writer := NewExifWriterWithPath(createTestExiftool(t), "   ")
+	written, err := writer.WriteOriginalFileNameIfMissing(testFile, "default_path.jpg")
+	if err != nil {
+		t.Fatalf("Expected no error with default exiftool path, got: %v", err)
+	}
+	if !written {
+		t.Error("Expected OriginalFileName to be written")
+	}
+}
+
+func TestExifWriter_NewExifWriterWithPath_CustomBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell wrapper")
+	}
+	realExiftool, err := exec.LookPath("exiftool")
+	if err != nil {
+		t.Fatalf("Failed to locate exiftool on PATH: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	calledFile := filepath.Join(tmpDir, "called.log")
+	wrapperPath := filepath.Join(tmpDir, "custom-exiftool.sh")
+
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > '" + calledFile + "'\n" +
+		"exec '" + realExiftool + "' \"$@\"\n"
+	if err := os.WriteFile(wrapperPath, []byte(script), 0755); err != nil {
+		t.Fatalf("Failed to write wrapper script: %v", err)
+	}
+
+	testFile := createValidJPEG(t, tmpDir, "custom_path.jpg")
+	writer := NewExifWriterWithPath(createTestExiftool(t), wrapperPath)
+
+	written, err := writer.WriteOriginalFileNameIfMissing(testFile, "custom_path.jpg")
+	if err != nil {
+		t.Fatalf("Expected no error with custom exiftool path, got: %v", err)
+	}
+	if !written {
+		t.Error("Expected OriginalFileName to be written")
+	}
+
+	rawArgs, err := os.ReadFile(calledFile)
+	if err != nil {
+		t.Fatalf("Expected custom exiftool wrapper to be invoked, failed to read log: %v", err)
+	}
+	if !strings.Contains(string(rawArgs), testFile) {
+		t.Errorf("Expected wrapper arguments to include %s, got: %s", testFile, string(rawArgs))
+	}
+
+	et := createTestExiftool(t)
+	infos := et.ExtractMetadata(testFile)
+	if len(infos) == 0 || infos[0].Err != nil {
+		t.Fatalf("Failed to extract metadata from %s", testFile)
+	}
+	got, err := infos[0].GetString(ExifOriginalFileName)
+	if err != nil {
+		t.Fatalf("Failed to read %s: %v", ExifOriginalFileName, err)
+	}
+	if got != "custom_path.jpg" {
+		t.Errorf("Expected %s to be %q, got %q", ExifOriginalFileName, "custom_path.jpg", got)
+	}
+}
+
+func TestExifWriter_NewExifWriterWithPath_InvalidBinaryPathReturnsError(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := createValidJPEG(t, tmpDir, "photo.jpg")
+
+	writer := NewExifWriterWithPath(createTestExiftool(t), filepath.Join(tmpDir, "missing-exiftool"))
+	written, err := writer.WriteOriginalFileNameIfMissing(testFile, "photo.jpg")
+	if err == nil {
+		t.Fatal("Expected error for nonexistent exiftool binary path")
+	}
+	if written {
+		t.Error("Expected written to be false on error")
+	}
+}
+
+func TestWithExiftoolPathConstructors_PropagateCustomBinary(t *testing.T) {
+	et := createTestExiftool(t)
+	customPath := "/custom/path/to/exiftool"
+
+	renamer, ok := NewFileRenamerWithExiftoolPath(et, customPath).(*fileRenamer)
+	if !ok {
+		t.Fatal("Expected *fileRenamer")
+	}
+	if w, ok := renamer.exifWriter.(*exifWriter); !ok || w.exiftoolPath != customPath {
+		t.Fatalf("Expected FileRenamer exifWriter path %q, got %#v", customPath, renamer.exifWriter)
+	}
+
+	organiser, ok := NewFileOrganiserWithExiftoolPath(et, customPath).(*fileOrganiser)
+	if !ok {
+		t.Fatal("Expected *fileOrganiser")
+	}
+	if w, ok := organiser.exifWriter.(*exifWriter); !ok || w.exiftoolPath != customPath {
+		t.Fatalf("Expected FileOrganiser exifWriter path %q, got %#v", customPath, organiser.exifWriter)
+	}
+	if r, ok := organiser.fileRenamer.(*fileRenamer); !ok {
+		t.Fatal("Expected *fileRenamer inside FileOrganiser")
+	} else if w, ok := r.exifWriter.(*exifWriter); !ok || w.exiftoolPath != customPath {
+		t.Fatalf("Expected nested FileRenamer exifWriter path %q, got %#v", customPath, r.exifWriter)
+	}
+
+	dirRenamer, ok := NewDirectoryRenamerWithExiftoolPath(et, customPath).(*directoryRenamer)
+	if !ok {
+		t.Fatal("Expected *directoryRenamer")
+	}
+	if w, ok := dirRenamer.exifWriter.(*exifWriter); !ok || w.exiftoolPath != customPath {
+		t.Fatalf("Expected DirectoryRenamer exifWriter path %q, got %#v", customPath, dirRenamer.exifWriter)
+	}
+	if r, ok := dirRenamer.fileRenamer.(*fileRenamer); !ok {
+		t.Fatal("Expected *fileRenamer inside DirectoryRenamer")
+	} else if w, ok := r.exifWriter.(*exifWriter); !ok || w.exiftoolPath != customPath {
+		t.Fatalf("Expected nested DirectoryRenamer FileRenamer path %q, got %#v", customPath, r.exifWriter)
+	}
+}

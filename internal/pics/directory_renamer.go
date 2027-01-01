@@ -25,13 +25,18 @@ type directoryRenamer struct {
 	exifWriter  ExifWriter
 }
 
-// NewDirectoryRenamer creates a new DirectoryRenamer instance
+// NewDirectoryRenamer creates a new DirectoryRenamer instance using the default exiftool binary on PATH
 func NewDirectoryRenamer(et *exiftool.Exiftool) DirectoryRenamer {
+	return NewDirectoryRenamerWithExiftoolPath(et, "")
+}
+
+// NewDirectoryRenamerWithExiftoolPath creates a new DirectoryRenamer instance using a custom exiftool binary path
+func NewDirectoryRenamerWithExiftoolPath(et *exiftool.Exiftool, exiftoolPath string) DirectoryRenamer {
 	return &directoryRenamer{
 		et:          et,
 		extensions:  NewExtensions(),
-		fileRenamer: NewFileRenamer(et),
-		exifWriter:  NewExifWriter(et),
+		fileRenamer: NewFileRenamerWithExiftoolPath(et, exiftoolPath),
+		exifWriter:  NewExifWriterWithPath(et, exiftoolPath),
 	}
 }
 
