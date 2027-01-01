@@ -780,3 +780,44 @@ func TestMoveFile_EXDEVChtimesError(t *testing.T) {
 	}
 	assertFileExists(t, src)
 }
+
+func TestFileOrganiser_SkipsHiddenDotFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createDirs(t, tmpDir)
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	// Hidden AppleDouble / OS files in source must be skipped during OrganiseByDate
+	createFileWithDate(t, sourceDir, "._IMG_0001.jpg", testDate)
+	createFileWithDate(t, sourceDir, ".DS_Store", testDate)
+	createFileWithDate(t, sourceDir, "IMG_0001.jpg", testDate)
+
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	if err := organiser.OrganiseByDate(sourceDir, targetDir, nil); err != nil {
+		t.Fatalf("OrganiseByDate failed: %v", err)
+	}
+
+	dateDir := filepath.Join(targetDir, "2023 06 June 15")
+	assertFileExists(t, filepath.Join(dateDir, "IMG_0001.jpg"))
+	assertFileNotExists(t, filepath.Join(dateDir, "._IMG_0001.jpg"))
+	assertFileNotExists(t, filepath.Join(dateDir, ".DS_Store"))
+
+	// Hidden video dot file inside date dir must be skipped by OrganiseVideosAndRenameImages
+	createFileWithDate(t, dateDir, "._CLIP_0001.mov", testDate)
+	if err := organiser.OrganiseVideosAndRenameImages(targetDir, nil); err != nil {
+		t.Fatalf("OrganiseVideosAndRenameImages failed: %v", err)
+	}
+
+	assertFileExists(t, filepath.Join(dateDir, "2023_06_June_15_00001.jpg"))
+	assertFileExists(t, filepath.Join(dateDir, "._CLIP_0001.mov"))
+	assertFileNotExists(t, filepath.Join(dateDir, "videos"))
+
+	// Incremental path when videos/ already exists must also skip hidden dot video files
+	videosDir := createDateDir(t, dateDir, "videos")
+	createFileWithDate(t, dateDir, "CLIP_0002.mov", testDate)
+	if err := organiser.OrganiseVideosAndRenameImages(targetDir, nil); err != nil {
+		t.Fatalf("Incremental OrganiseVideosAndRenameImages failed: %v", err)
+	}
+	assertFileExists(t, filepath.Join(dateDir, "._CLIP_0001.mov"))
+	assertFileNotExists(t, filepath.Join(videosDir, "._CLIP_0001.mov"))
+	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00001.mov"))
+}

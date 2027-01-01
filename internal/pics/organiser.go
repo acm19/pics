@@ -121,7 +121,7 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 	totalFiles := 0
 	var heicPaths, movPaths []string
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || isHiddenFile(entry.Name()) {
 			continue
 		}
 		totalFiles++
@@ -153,7 +153,7 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 
 	current := 0
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || isHiddenFile(entry.Name()) {
 			continue
 		}
 		filePath := filepath.Join(sourceDir, entry.Name())
@@ -296,7 +296,7 @@ func (o *fileOrganiser) organiseVideos(dir string, baseName string, pairedRootMo
 		}
 		moved := 0
 		for _, entry := range entries {
-			if entry.IsDir() {
+			if entry.IsDir() || isHiddenFile(entry.Name()) {
 				continue
 			}
 			srcPath := filepath.Join(dir, entry.Name())

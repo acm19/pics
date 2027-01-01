@@ -269,7 +269,7 @@ func discoverDirectoryLiveVideos(dir string, et *exiftool.Exiftool, ext Extensio
 
 	var rootHEICs, rootMOVs []string
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || isHiddenFile(entry.Name()) {
 			continue
 		}
 		filePath := filepath.Join(dir, entry.Name())
@@ -302,7 +302,7 @@ func discoverDirectoryLiveVideos(dir string, et *exiftool.Exiftool, ext Extensio
 		}
 		var existingLiveMOVs []string
 		for _, entry := range liveEntries {
-			if entry.IsDir() {
+			if entry.IsDir() || isHiddenFile(entry.Name()) {
 				continue
 			}
 			filePath := filepath.Join(liveVideosDir, entry.Name())

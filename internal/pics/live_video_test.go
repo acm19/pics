@@ -337,3 +337,32 @@ func TestBuildLiveVideoMoves_LiveVideosDirStatAndReadErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverDirectoryLiveVideos_SkipsHiddenDotFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	liveDir := filepath.Join(tmpDir, liveVideosDirName)
+	if err := os.MkdirAll(liveDir, 0755); err != nil {
+		t.Fatalf("Failed to create live_videos dir: %v", err)
+	}
+
+	// AppleDouble hidden files in root and live_videos must be ignored
+	createFile(t, tmpDir, "._IMG_0001.HEIC")
+	createFile(t, tmpDir, "._IMG_0001.MOV")
+	createFile(t, liveDir, "._2023_06_June_15_00001.mov")
+	createFile(t, tmpDir, "IMG_0001.HEIC")
+	createFile(t, tmpDir, "IMG_0001.MOV")
+
+	et := createTestExiftool(t)
+	ext := NewExtensions()
+	pairing, err := discoverDirectoryLiveVideos(tmpDir, et, ext)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	if len(pairing.heicToLiveMov) != 1 {
+		t.Errorf("Expected exactly 1 pair, got %d: %v", len(pairing.heicToLiveMov), pairing.heicToLiveMov)
+	}
+	if len(pairing.untouchedOrphans) != 0 {
+		t.Errorf("Expected hidden dot file in live_videos not to be tracked as orphan, got %v", pairing.untouchedOrphans)
+	}
+}

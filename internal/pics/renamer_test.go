@@ -737,3 +737,31 @@ func TestFileRenamer_ErrorPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestFileRenamer_SkipsHiddenDotFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDir := filepath.Join(tmpDir, "test")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatalf("Failed to create test directory: %v", err)
+	}
+
+	createFile(t, testDir, "._IMG_0001.jpg")
+	createFile(t, testDir, ".DS_Store")
+	createFile(t, testDir, ".hidden.heic")
+	createFile(t, testDir, "real_photo.jpg")
+
+	renamer := NewFileRenamer(createTestExiftool(t))
+	ext := NewExtensions()
+	count, err := renamer.RenameFilesWithPattern(testDir, "2023_06_June_15", ext.IsImage, nil)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("Expected only 1 real image renamed, got %d", count)
+	}
+
+	assertFileExists(t, filepath.Join(testDir, "2023_06_June_15_00001.jpg"))
+	assertFileExists(t, filepath.Join(testDir, "._IMG_0001.jpg"))
+	assertFileExists(t, filepath.Join(testDir, ".DS_Store"))
+	assertFileExists(t, filepath.Join(testDir, ".hidden.heic"))
+}
