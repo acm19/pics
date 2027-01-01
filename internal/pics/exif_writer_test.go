@@ -511,3 +511,66 @@ func TestExifWriter_ReadOriginalFileName_NonStringFieldFailsClosed(t *testing.T)
 		t.Errorf("Expected empty string after trimming whitespace, got %q", got)
 	}
 }
+
+func TestExifWriter_EndOfOptionsWithLeadingDashFilename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell wrapper")
+	}
+	realExiftool, err := exec.LookPath("exiftool")
+	if err != nil {
+		t.Fatalf("Failed to locate exiftool on PATH: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("Failed to create binDir: %v", err)
+	}
+	argsLog := filepath.Join(tmpDir, "args.log")
+	wrapperPath := filepath.Join(binDir, "exiftool")
+
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > '" + argsLog + "'\n" +
+		"exec '" + realExiftool + "' \"$@\"\n"
+	if err := os.WriteFile(wrapperPath, []byte(script), 0755); err != nil {
+		t.Fatalf("Failed to write wrapper script: %v", err)
+	}
+
+	et := createTestExiftool(t)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	testFile := createValidJPEG(t, tmpDir, "-leading-dash.jpg")
+	writer := NewExifWriter(et)
+
+	written, err := writer.WriteOriginalFileNameIfMissing(testFile, "-leading-dash.jpg")
+	if err != nil {
+		t.Fatalf("Expected no error for leading-dash filename, got: %v", err)
+	}
+	if !written {
+		t.Error("Expected OriginalFileName to be written")
+	}
+
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("Expected exiftool wrapper to be invoked, failed to read log: %v", err)
+	}
+	args := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if len(args) < 2 {
+		t.Fatalf("Expected at least 2 arguments, got: %v", args)
+	}
+	if args[len(args)-2] != "--" || args[len(args)-1] != testFile {
+		t.Errorf("Expected final arguments [-- %s], got: %v", testFile, args[len(args)-2:])
+	}
+
+	infos := et.ExtractMetadata(testFile)
+	if len(infos) == 0 || infos[0].Err != nil {
+		t.Fatalf("Failed to extract metadata from %s", testFile)
+	}
+	got, err := infos[0].GetString(ExifOriginalFileName)
+	if err != nil {
+		t.Fatalf("Failed to read %s: %v", ExifOriginalFileName, err)
+	}
+	if got != "-leading-dash.jpg" {
+		t.Errorf("Expected %s to be %q, got %q", ExifOriginalFileName, "-leading-dash.jpg", got)
+	}
+}

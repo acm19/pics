@@ -89,11 +89,13 @@ func (w *exifWriter) writeOriginalFileName(filePath, value string) (bool, error)
 	// -overwrite_original prevents creating backup files
 	// -P preserves the file modification date/time
 	// -m ignores minor errors (e.g., truncated IFD directories in older files)
+	// -- terminates option parsing so paths starting with '-' are never treated as flags
 	cmd := exec.Command("exiftool",
 		"-m",
 		"-"+ExifOriginalFileName+"="+value,
 		"-overwrite_original",
 		"-P",
+		"--",
 		filePath)
 
 	output, err := cmd.CombinedOutput()
