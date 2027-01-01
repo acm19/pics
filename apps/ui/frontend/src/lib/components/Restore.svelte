@@ -1,9 +1,10 @@
 <script>
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { Events } from '@wailsio/runtime';
   import { Restore, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
-  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
   import { subscribeProgress } from '../progressEvents.js';
+  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
+  import { years, months, formatDateFilter, isDateRangeValid, formatError } from '../dateFilter';
 
   let bucket = '';
   let targetDir = '';
@@ -16,59 +17,58 @@
   let error = '';
   let success = false;
 
-  let unsubscribeProgress;
-
-  // Generate year options (current year - 10 to current year + 1)
-  const currentYear = new Date().getFullYear();
-  const years = Array.from({ length: 12 }, (_, i) => currentYear - 10 + i);
-  const months = [
-    { value: '01', label: 'January' },
-    { value: '02', label: 'February' },
-    { value: '03', label: 'March' },
-    { value: '04', label: 'April' },
-    { value: '05', label: 'May' },
-    { value: '06', label: 'June' },
-    { value: '07', label: 'July' },
-    { value: '08', label: 'August' },
-    { value: '09', label: 'September' },
-    { value: '10', label: 'October' },
-    { value: '11', label: 'November' },
-    { value: '12', label: 'December' },
-  ];
+  let unsubscribeProgress = null;
 
   // Build filter strings from selectors
-  $: fromFilter = fromYear ? (fromMonth ? `${fromMonth}/${fromYear}` : `${fromYear}`) : '';
-  $: toFilter = toYear ? (toMonth ? `${toMonth}/${toYear}` : `${toYear}`) : '';
+  $: fromFilter = formatDateFilter(fromYear, fromMonth);
+  $: toFilter = formatDateFilter(toYear, toMonth);
+  $: dateRangeValid = isDateRangeValid(fromYear, fromMonth, toYear, toMonth);
 
   // Clear month when year is cleared
   $: if (!fromYear) fromMonth = '';
   $: if (!toYear) toMonth = '';
 
   onMount(() => {
-    unsubscribeProgress = subscribeProgress(Events, (data) => {
-      if (isProcessing) progress = data;
-    }, 'restore:progress');
+    try {
+      unsubscribeProgress = subscribeProgress(Events, (data) => {
+        if (isProcessing) progress = data;
+      }, 'restore:progress');
+    } catch (err) {
+      error = formatError(err);
+    }
   });
 
   onDestroy(() => {
-    unsubscribeProgress?.();
+    if (typeof unsubscribeProgress === 'function') {
+      unsubscribeProgress();
+      unsubscribeProgress = null;
+    }
   });
 
   async function selectTarget() {
     if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
-      if (dir) targetDir = dir;
+      if (dir) {
+        targetDir = dir;
+        error = '';
+      }
     } catch (err) {
-      console.error('Failed to select directory:', err);
+      error = formatError(err);
     }
   }
 
   async function startRestore() {
     if (isDisabled) return;
 
-    if (!bucket || !targetDir) {
-      error = 'Please enter S3 bucket name and select target directory';
+    const trimmedBucket = bucket.trim();
+    if (!trimmedBucket || !targetDir) {
+      error = 'Please enter an S3 bucket name and select a target directory';
+      return;
+    }
+
+    if (!dateRangeValid) {
+      error = 'Invalid date range: From date must not be after To date';
       return;
     }
 
@@ -79,26 +79,27 @@
     progress = { stage: '', current: 0, total: 0, message: '', file: '' };
 
     try {
-      await Restore({ bucket, targetDir, fromFilter, toFilter });
+      await Restore({ bucket: trimmedBucket, targetDir, fromFilter, toFilter });
       success = true;
       progress = { stage: 'completed', current: 0, total: 0, message: 'Restore completed successfully!', file: '' };
     } catch (err) {
-      error = err.toString();
+      error = formatError(err);
     } finally {
       isProcessing = false;
       activeOperation.finish('restore');
     }
   }
 
-  $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
   $: anotherOperationActive = isOtherOperationActive($activeOperation, 'restore');
   $: isDisabled = isProcessing || anotherOperationActive;
+  $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 </script>
 
 <div class="restore">
   <h2>Restore from S3</h2>
   <p class="description">
-    Download and extract tar.gz archives from S3 bucket to local directory.
+    Download and extract <code>tar.gz</code> archives (including <code>videos/</code> and <code>live_videos/</code>)
+    from an S3 bucket to a local directory. Archives in Glacier / Deep Archive must be thawed first.
   </p>
 
   <div class="form">
@@ -153,7 +154,11 @@
       <small>Leave empty to restore until the end</small>
     </div>
 
-    <button class="btn-primary" on:click={startRestore} disabled={isDisabled || !bucket || !targetDir}>
+    {#if !dateRangeValid}
+      <p class="validation-error">From date must not be after To date.</p>
+    {/if}
+
+    <button class="btn-primary" on:click={startRestore} disabled={isDisabled || !bucket.trim() || !targetDir || !dateRangeValid}>
       {isProcessing ? 'Restoring...' : anotherOperationActive ? 'Another operation is in progress...' : 'Start Restore'}
     </button>
   </div>
@@ -205,6 +210,14 @@
     margin: 0 0 24px 0;
     color: var(--text-secondary);
     font-size: 14px;
+  }
+
+  .description code {
+    background-color: var(--secondary-bg);
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-family: monospace;
+    font-size: 13px;
   }
 
   .form {
@@ -280,6 +293,12 @@
     background-color: rgba(76, 175, 80, 0.1);
     border: 1px solid var(--success);
     color: var(--success);
+  }
+
+  .validation-error {
+    margin: 0 0 12px 0;
+    font-size: 13px;
+    color: var(--error);
   }
 
   small {

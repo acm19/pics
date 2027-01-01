@@ -1,46 +1,73 @@
 <script>
   import { Rename, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
   import { activeOperation, isOtherOperationActive } from '../operationStore.js';
+  import { formatError } from '../dateFilter';
 
   let directory = '';
   let newName = '';
   let isProcessing = false;
   let error = '';
-  let success = false;
+  let successMessage = '';
 
   async function selectDir() {
     if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
-      if (dir) directory = dir;
+      if (dir) {
+        directory = dir;
+        error = '';
+        successMessage = '';
+      }
     } catch (err) {
-      console.error('Failed to select directory:', err);
+      error = formatError(err);
     }
+  }
+
+  function normaliseNewName(raw) {
+    return raw.trim().split(/\s+/).filter(Boolean).join(' ');
   }
 
   async function startRename() {
     if (isDisabled) return;
 
-    if (!directory || !newName) {
-      error = 'Please select directory and enter a new name';
+    if (!directory) {
+      error = 'Please select a date-based directory';
+      return;
+    }
+
+    if (newName.includes('/') || newName.includes('\\') || newName.includes('\0')) {
+      error = 'New name must not contain path separators or NUL bytes';
+      return;
+    }
+
+    const normalisedName = normaliseNewName(newName);
+    if (normalisedName === '.' || normalisedName === '..') {
+      error = 'New name must not be "." or ".."';
       return;
     }
 
     if (!activeOperation.tryStart('rename')) return;
     isProcessing = true;
     error = '';
-    success = false;
+    successMessage = '';
 
     try {
-      await Rename({ directory, newName });
-      success = true;
+      const updatedDir = await Rename({ directory, newName: normalisedName });
+      if (updatedDir) {
+        directory = updatedDir;
+      }
+      successMessage = updatedDir
+        ? `Directory renamed successfully to: ${updatedDir}`
+        : 'Directory renamed successfully!';
     } catch (err) {
-      error = err.toString();
+      error = formatError(err);
     } finally {
       isProcessing = false;
       activeOperation.finish('rename');
     }
   }
+
+  $: normalisedPreview = normaliseNewName(newName);
   $: anotherOperationActive = isOtherOperationActive($activeOperation, 'rename');
   $: isDisabled = isProcessing || anotherOperationActive;
 </script>
@@ -48,7 +75,8 @@
 <div class="rename">
   <h2>Rename Directory</h2>
   <p class="description">
-    Rename a date-based directory and update all image filenames accordingly.
+    Rename a date-based directory and update all image, video (<code>videos/</code>), and paired live video
+    (<code>live_videos/</code>) filenames accordingly.
     Expected format: <code>YYYY MM Month DD [name]</code>
   </p>
 
@@ -59,16 +87,22 @@
         <input type="text" id="directory" bind:value={directory} readonly placeholder="Select date-based directory..." />
         <button on:click={selectDir} disabled={isDisabled}>Browse</button>
       </div>
-      <p class="hint">Example: 2024 01 January 15 vacation</p>
+      <p class="hint">Example: 2024 01 January 15 holiday</p>
     </div>
 
     <div class="form-group">
-      <label for="newName">New Name</label>
-      <input type="text" id="newName" bind:value={newName} placeholder="beach-trip" disabled={isDisabled} />
-      <p class="hint">Will rename to: 2024 01 January 15 beach-trip</p>
+      <label for="newName">New Name (optional)</label>
+      <input type="text" id="newName" bind:value={newName} placeholder="beach-trip (leave blank to remove suffix)" disabled={isDisabled} />
+      <p class="hint">
+        {#if normalisedPreview}
+          Will rename to: YYYY MM Month DD {normalisedPreview}
+        {:else}
+          Leave blank to clear the suffix (e.g. 2024 01 January 15)
+        {/if}
+      </p>
     </div>
 
-    <button class="btn-primary" on:click={startRename} disabled={isDisabled || !directory || !newName}>
+    <button class="btn-primary" on:click={startRename} disabled={isDisabled || !directory}>
       {isProcessing ? 'Renaming...' : anotherOperationActive ? 'Another operation is in progress...' : 'Rename Directory'}
     </button>
   </div>
@@ -79,9 +113,9 @@
     </div>
   {/if}
 
-  {#if success}
+  {#if successMessage}
     <div class="alert alert-success">
-      Directory renamed successfully!
+      {successMessage}
     </div>
   {/if}
 </div>
