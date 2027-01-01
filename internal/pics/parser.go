@@ -247,6 +247,8 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 
 	cleanSourceDir := resolveWalkRoot(sourceDir)
 	heicStemsByDir := make(map[string]map[string]struct{})
+	dirIDs := make(map[string]int)
+	nextDirID := 0
 
 	filepath.Walk(cleanSourceDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -285,13 +287,17 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 				return err
 			}
 
-			// Use directory structure as prefix, replacing path separators with dashes
-			prefix := strings.ReplaceAll(filepath.Dir(relPath), string(filepath.Separator), "-")
-			if prefix == "." {
-				prefix = "root"
+			// Assign a unique monotonic directory ID per directory so distinct paths never collide
+			// while sibling files (e.g. HEIC/MOV pairs) in the same directory share the same prefix
+			relDir := filepath.Dir(relPath)
+			dirID, ok := dirIDs[relDir]
+			if !ok {
+				dirID = nextDirID
+				dirIDs[relDir] = dirID
+				nextDirID++
 			}
 
-			destPath := filepath.Join(tmpTarget, fmt.Sprintf("%s-%s", prefix, filepath.Base(path)))
+			destPath := filepath.Join(tmpTarget, fmt.Sprintf("d%06d-%s", dirID, filepath.Base(path)))
 			logger.Debug("Discovered file", "path", path, "dest", destPath)
 
 			jobs <- fileToProcess{

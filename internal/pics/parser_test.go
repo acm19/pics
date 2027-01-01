@@ -878,3 +878,189 @@ func TestCopyFilePreserveTime_CopyError(t *testing.T) {
 		t.Errorf("Expected partial destination file %s to be removed on copy failure, stat err: %v", dstPath, statErr)
 	}
 }
+
+func TestMediaParser_DiscoverFiles_InjectiveFlattening(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir := createSubdir(t, tmpDir, "source")
+	tmpTarget := createSubdir(t, tmpDir, "tmp")
+
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	rootPhoto := createMediaFile(t, sourceDir, "photo.jpg", testDate)
+	rootSubPhoto := createMediaFile(t, createSubdir(t, sourceDir, "root"), "photo.jpg", testDate)
+
+	nestedClip := createMediaFile(t, createSubdir(t, createSubdir(t, sourceDir, "a"), "b"), "clip.jpg", testDate)
+	dashedClip := createMediaFile(t, createSubdir(t, sourceDir, "a-b"), "clip.jpg", testDate)
+
+	iphoneDir := createSubdir(t, sourceDir, "iphone")
+	liveHEIC := createMediaFile(t, iphoneDir, "IMG_0001.HEIC", testDate)
+	liveMOV := createMediaFile(t, iphoneDir, "IMG_0001.MOV", testDate)
+
+	otherDir := createSubdir(t, sourceDir, "other")
+	otherMOV := createMediaFile(t, otherDir, "IMG_0001.MOV", testDate)
+
+	p := &mediaParser{extensions: NewExtensions()}
+	jobs := make(chan fileToProcess, 16)
+
+	p.discoverFiles(sourceDir, tmpTarget, jobs)
+
+	bySrc := make(map[string]fileToProcess)
+	seenDest := make(map[string]string)
+	for job := range jobs {
+		bySrc[job.srcPath] = job
+		if prev, dup := seenDest[job.destPath]; dup {
+			t.Errorf("Destination path collision at %s between %s and %s", job.destPath, prev, job.srcPath)
+		}
+		seenDest[job.destPath] = job.srcPath
+
+		base := filepath.Base(job.destPath)
+		if len(base) < 8 || base[0] != 'd' || base[7] != '-' {
+			t.Errorf("Expected monotonic dXXXXXX- prefix, got %q", base)
+		}
+	}
+
+	if len(bySrc) != 7 {
+		t.Fatalf("Expected 7 discovered files, got %d", len(bySrc))
+	}
+
+	if bySrc[rootPhoto].destPath == bySrc[rootSubPhoto].destPath {
+		t.Errorf("Expected distinct destinations for root and root/ subdir: %s", bySrc[rootPhoto].destPath)
+	}
+	if bySrc[nestedClip].destPath == bySrc[dashedClip].destPath {
+		t.Errorf("Expected distinct destinations for a/b and a-b subdirs: %s", bySrc[nestedClip].destPath)
+	}
+
+	if fileStem(bySrc[liveHEIC].destPath) != fileStem(bySrc[liveMOV].destPath) {
+		t.Errorf("Expected sibling HEIC and MOV to share flattened stem, got %q and %q",
+			fileStem(bySrc[liveHEIC].destPath), fileStem(bySrc[liveMOV].destPath))
+	}
+	if !bySrc[liveMOV].isLiveVideo {
+		t.Error("Expected sibling MOV to be detected as a live video")
+	}
+	if fileStem(bySrc[liveHEIC].destPath) == fileStem(bySrc[otherMOV].destPath) {
+		t.Errorf("Expected MOV in different directory to have a different prefix from HEIC")
+	}
+	if bySrc[otherMOV].isLiveVideo {
+		t.Error("Expected MOV without sibling HEIC in its directory not to be a live video")
+	}
+}
+
+func TestMediaParser_Parse_CollidingSubdirNamesPreserved(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	writeFileWithPayload := func(dir, name, payload string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(payload), 0644); err != nil {
+			t.Fatalf("Failed to write %s: %v", p, err)
+		}
+		if err := os.Chtimes(p, testDate, testDate); err != nil {
+			t.Fatalf("Failed to set mtime on %s: %v", p, err)
+		}
+	}
+
+	rootSub := createSubdir(t, sourceDir, "root")
+	nestedAB := createSubdir(t, createSubdir(t, sourceDir, "a"), "b")
+	dashedAB := createSubdir(t, sourceDir, "a-b")
+
+	expectedPayloads := map[string]bool{
+		"payload-root":        false,
+		"payload-root-subdir": false,
+		"payload-a-slash-b":   false,
+		"payload-a-dash-b":    false,
+	}
+	writeFileWithPayload(sourceDir, "photo.jpg", "payload-root")
+	writeFileWithPayload(rootSub, "photo.jpg", "payload-root-subdir")
+	writeFileWithPayload(nestedAB, "clip.jpg", "payload-a-slash-b")
+	writeFileWithPayload(dashedAB, "clip.jpg", "payload-a-dash-b")
+
+	// Also place colliding IMG_0001.HEIC + IMG_0001.MOV Live Photo pairs in a/b and a-b
+	expectedHEICPayloads := map[string]bool{
+		"heic-a-slash-b": false,
+		"heic-a-dash-b":  false,
+	}
+	expectedLiveMOVPayloads := map[string]bool{
+		"mov-a-slash-b": false,
+		"mov-a-dash-b":  false,
+	}
+	writeFileWithPayload(nestedAB, "IMG_0001.HEIC", "heic-a-slash-b")
+	writeFileWithPayload(nestedAB, "IMG_0001.MOV", "mov-a-slash-b")
+	writeFileWithPayload(dashedAB, "IMG_0001.HEIC", "heic-a-dash-b")
+	writeFileWithPayload(dashedAB, "IMG_0001.MOV", "mov-a-dash-b")
+
+	if err := createTestParser(t).Parse(sourceDir, targetDir, testParseOptions); err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	expectedDir := filepath.Join(targetDir, "2023 06 June 15")
+	entries, err := os.ReadDir(expectedDir)
+	if err != nil {
+		t.Fatalf("Failed to read date directory: %v", err)
+	}
+
+	jpgCount := 0
+	heicCount := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(expectedDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("Failed to read output file %s: %v", entry.Name(), err)
+		}
+		content := string(data)
+		switch strings.ToLower(filepath.Ext(entry.Name())) {
+		case ".jpg":
+			jpgCount++
+			if _, ok := expectedPayloads[content]; ok {
+				expectedPayloads[content] = true
+			}
+		case ".heic":
+			heicCount++
+			if _, ok := expectedHEICPayloads[content]; ok {
+				expectedHEICPayloads[content] = true
+			}
+		}
+	}
+	if jpgCount != 4 {
+		t.Errorf("Expected all 4 JPG images from colliding paths to be preserved, got %d", jpgCount)
+	}
+	for payload, found := range expectedPayloads {
+		if !found {
+			t.Errorf("Expected JPG payload %q to survive without overwrite", payload)
+		}
+	}
+	if heicCount != 2 {
+		t.Errorf("Expected both HEIC images from colliding a/b and a-b paths to be preserved, got %d", heicCount)
+	}
+	for payload, found := range expectedHEICPayloads {
+		if !found {
+			t.Errorf("Expected HEIC payload %q to survive without overwrite", payload)
+		}
+	}
+
+	liveDir := filepath.Join(expectedDir, "live_videos")
+	liveEntries, err := os.ReadDir(liveDir)
+	if err != nil {
+		t.Fatalf("Failed to read live_videos directory: %v", err)
+	}
+	if len(liveEntries) != 2 {
+		t.Errorf("Expected both live MOV clips from colliding a/b and a-b paths to be paired, got %d", len(liveEntries))
+	}
+	for _, entry := range liveEntries {
+		data, err := os.ReadFile(filepath.Join(liveDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("Failed to read live video %s: %v", entry.Name(), err)
+		}
+		if _, ok := expectedLiveMOVPayloads[string(data)]; ok {
+			expectedLiveMOVPayloads[string(data)] = true
+		}
+	}
+	for payload, found := range expectedLiveMOVPayloads {
+		if !found {
+			t.Errorf("Expected live MOV payload %q to survive without overwrite", payload)
+		}
+	}
+}
