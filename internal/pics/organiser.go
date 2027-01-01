@@ -96,14 +96,19 @@ type fileOrganiser struct {
 	exifWriter    ExifWriter
 }
 
-// NewFileOrganiser creates a new FileOrganiser instance
+// NewFileOrganiser creates a new FileOrganiser instance using the default exiftool binary on PATH
 func NewFileOrganiser(et *exiftool.Exiftool) FileOrganiser {
+	return NewFileOrganiserWithExiftoolPath(et, "")
+}
+
+// NewFileOrganiserWithExiftoolPath creates a new FileOrganiser instance using a custom exiftool binary path
+func NewFileOrganiserWithExiftoolPath(et *exiftool.Exiftool, exiftoolPath string) FileOrganiser {
 	return &fileOrganiser{
 		et:            et,
 		dateExtractor: NewFileDateExtractor(et),
 		extensions:    NewExtensions(),
-		fileRenamer:   NewFileRenamer(et),
-		exifWriter:    NewExifWriter(et),
+		fileRenamer:   NewFileRenamerWithExiftoolPath(et, exiftoolPath),
+		exifWriter:    NewExifWriterWithPath(et, exiftoolPath),
 	}
 }
 
