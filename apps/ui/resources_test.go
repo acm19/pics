@@ -17,12 +17,13 @@ func TestExtractBinariesFromFS_UnixWithLib(t *testing.T) {
 		"build/resources/linux/lib/Image/ExifTool/Writer.pm": {Data: []byte("package Writer;")},
 	}
 
-	etPath, joPath, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", true)
+	etPath, joPath, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", "lib", true)
 	if err != nil {
 		t.Fatalf("Expected extraction to succeed, got: %v", err)
 	}
 	defer os.RemoveAll(toolsDir)
 
+	// Verify private 0700 temp directory with random suffix
 	if !strings.HasPrefix(filepath.Base(toolsDir), "pics-ui-tools-") {
 		t.Errorf("Expected per-process temp dir prefix pics-ui-tools-, got %s", toolsDir)
 	}
@@ -36,6 +37,7 @@ func TestExtractBinariesFromFS_UnixWithLib(t *testing.T) {
 		}
 	}
 
+	// Verify binaries are extracted and executable
 	for _, bin := range []string{etPath, joPath} {
 		fi, err := os.Stat(bin)
 		if err != nil {
@@ -46,6 +48,7 @@ func TestExtractBinariesFromFS_UnixWithLib(t *testing.T) {
 		}
 	}
 
+	// Verify nested lib files extracted
 	nested := filepath.Join(toolsDir, "lib", "Image", "ExifTool", "Writer.pm")
 	data, err := os.ReadFile(nested)
 	if err != nil {
@@ -55,13 +58,68 @@ func TestExtractBinariesFromFS_UnixWithLib(t *testing.T) {
 		t.Errorf("Unexpected nested file content: %q", string(data))
 	}
 
-	_, _, toolsDir2, err := extractBinariesFromFS(fsys, "linux", "", true)
+	// Verify second call creates a distinct temp directory
+	_, _, toolsDir2, err := extractBinariesFromFS(fsys, "linux", "", "lib", true)
 	if err != nil {
 		t.Fatalf("Expected second extraction to succeed, got: %v", err)
 	}
 	defer os.RemoveAll(toolsDir2)
 	if toolsDir == toolsDir2 {
 		t.Errorf("Expected unique temp directories per call, got same path %s", toolsDir)
+	}
+}
+
+func TestExtractBinariesFromFS_WindowsWithExiftoolFiles(t *testing.T) {
+	fsys := fstest.MapFS{
+		"build/resources/windows/exiftool.exe":                         {Data: []byte("MZ-exiftool")},
+		"build/resources/windows/jpegoptim.exe":                        {Data: []byte("MZ-jpegoptim")},
+		"build/resources/windows/exiftool_files/perl538.dll":           {Data: []byte("perl-dll")},
+		"build/resources/windows/exiftool_files/lib/_charnames.pm":     {Data: []byte("underscore-module")},
+		"build/resources/windows/exiftool_files/lib/Image/ExifTool.pm": {Data: []byte("win-exiftool-pm")},
+	}
+
+	etPath, joPath, toolsDir, err := extractBinariesFromFS(fsys, "windows", ".exe", "exiftool_files", true)
+	if err != nil {
+		t.Fatalf("Expected Windows extraction with exiftool_files to succeed, got: %v", err)
+	}
+	defer os.RemoveAll(toolsDir)
+
+	if filepath.Base(etPath) != "exiftool.exe" {
+		t.Errorf("Expected exiftool.exe, got %s", etPath)
+	}
+	if filepath.Base(joPath) != "jpegoptim.exe" {
+		t.Errorf("Expected jpegoptim.exe, got %s", joPath)
+	}
+
+	dllData, err := os.ReadFile(filepath.Join(toolsDir, "exiftool_files", "perl538.dll"))
+	if err != nil {
+		t.Fatalf("Expected exiftool_files/perl538.dll to be extracted: %v", err)
+	}
+	if string(dllData) != "perl-dll" {
+		t.Errorf("Unexpected DLL contents: %q", string(dllData))
+	}
+
+	underscorePM := filepath.Join(toolsDir, "exiftool_files", "lib", "_charnames.pm")
+	if _, err := os.Stat(underscorePM); err != nil {
+		t.Fatalf("Expected underscore-prefixed Perl module to be extracted: %v", err)
+	}
+
+	nestedPM := filepath.Join(toolsDir, "exiftool_files", "lib", "Image", "ExifTool.pm")
+	if _, err := os.Stat(nestedPM); err != nil {
+		t.Fatalf("Expected nested Windows exiftool_files file to be extracted: %v", err)
+	}
+}
+
+func TestExtractBinariesFromFS_WindowsMissingRequiredExiftoolFiles(t *testing.T) {
+	fsys := fstest.MapFS{
+		"build/resources/windows/exiftool.exe":  {Data: []byte("MZ-exiftool")},
+		"build/resources/windows/jpegoptim.exe": {Data: []byte("MZ-jpegoptim")},
+	}
+
+	_, _, toolsDir, err := extractBinariesFromFS(fsys, "windows", ".exe", "exiftool_files", true)
+	if err == nil {
+		os.RemoveAll(toolsDir)
+		t.Fatal("Expected error when required Windows exiftool_files directory is missing")
 	}
 }
 
@@ -83,25 +141,38 @@ func TestExtractBinariesFromFS_ErrorPaths(t *testing.T) {
 		fsys := fstest.MapFS{
 			"build/resources/linux/jpegoptim": {Data: []byte("jo")},
 		}
-		_, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", true)
+		_, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", "lib", true)
 		if err == nil {
 			os.RemoveAll(toolsDir)
 			t.Fatal("Expected error when exiftool is missing")
 		}
 	})
 
-	t.Run("missing lib dir", func(t *testing.T) {
+	t.Run("missing required aux dir", func(t *testing.T) {
 		fsys := fstest.MapFS{
 			"build/resources/linux/exiftool":  {Data: []byte("et")},
 			"build/resources/linux/jpegoptim": {Data: []byte("jo")},
 		}
-		_, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", true)
+		_, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", "lib", true)
 		if err == nil {
 			os.RemoveAll(toolsDir)
-			t.Fatal("Expected error when lib directory is missing")
+			t.Fatal("Expected error when required lib directory is missing")
 		}
 		if toolsDir != "" {
 			t.Errorf("Expected empty toolsDir on error, got %q", toolsDir)
+		}
+	})
+
+	t.Run("required aux path is a file not a directory", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"build/resources/linux/exiftool":  {Data: []byte("et")},
+			"build/resources/linux/jpegoptim": {Data: []byte("jo")},
+			"build/resources/linux/lib":       {Data: []byte("not-a-dir")},
+		}
+		_, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", "lib", true)
+		if err == nil {
+			os.RemoveAll(toolsDir)
+			t.Fatal("Expected error when required lib entry is not a directory")
 		}
 	})
 
@@ -110,7 +181,7 @@ func TestExtractBinariesFromFS_ErrorPaths(t *testing.T) {
 			"build/resources/linux/exiftool":              {Data: []byte("et")},
 			"build/resources/linux/lib/Image/ExifTool.pm": {Data: []byte("pm")},
 		}
-		_, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", true)
+		_, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", "lib", true)
 		if err == nil {
 			os.RemoveAll(toolsDir)
 			t.Fatal("Expected error when jpegoptim is missing")
@@ -143,7 +214,7 @@ func TestExtractHelpers_ErrorPaths(t *testing.T) {
 			"build/resources/linux/exiftool":  {Data: []byte("et")},
 			"build/resources/linux/jpegoptim": {Data: []byte("jo")},
 		}
-		if _, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", false); err == nil {
+		if _, _, toolsDir, err := extractBinariesFromFS(fsys, "linux", "", "", false); err == nil {
 			_ = os.RemoveAll(toolsDir)
 			t.Fatal("Expected error when TMPDIR does not exist")
 		}

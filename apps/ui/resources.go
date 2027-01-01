@@ -12,10 +12,10 @@ import (
 // to a private per-process temporary directory and returns their paths along with
 // the temporary directory path for cleanup on shutdown.
 func ExtractBinaries() (exiftoolPath, jpegoptimPath, toolsDir string, err error) {
-	return extractBinariesFromFS(resources, platformDir, platformExt, hasLib)
+	return extractBinariesFromFS(resources, platformDir, platformExt, auxDirName, auxDirRequired)
 }
 
-func extractBinariesFromFS(fsys fs.FS, dir, ext string, includeLib bool) (exiftoolPath, jpegoptimPath, toolsDir string, err error) {
+func extractBinariesFromFS(fsys fs.FS, dir, ext, auxDir string, auxRequired bool) (exiftoolPath, jpegoptimPath, toolsDir string, err error) {
 	// Create a private per-process temporary directory (0700) for extracted binaries
 	tempDir, err := os.MkdirTemp("", "pics-ui-tools-*")
 	if err != nil {
@@ -45,12 +45,19 @@ func extractBinariesFromFS(fsys fs.FS, dir, ext string, includeLib bool) (exifto
 		return "", "", "", fmt.Errorf("failed to extract exiftool: %w", err)
 	}
 
-	// Extract lib directory for exiftool on Unix platforms
-	if includeLib {
-		libSrc := path.Join("build/resources", dir, "lib")
-		libDest := filepath.Join(tempDir, "lib")
-		if err := extractDir(fsys, libSrc, libDest); err != nil {
-			return "", "", "", fmt.Errorf("failed to extract exiftool lib: %w", err)
+	// Extract auxiliary directory (lib on Unix, exiftool_files on Windows when bundled)
+	if auxDir != "" {
+		auxSrc := path.Join("build/resources", dir, auxDir)
+		if info, statErr := fs.Stat(fsys, auxSrc); statErr == nil && info.IsDir() {
+			auxDest := filepath.Join(tempDir, auxDir)
+			if err := extractDir(fsys, auxSrc, auxDest); err != nil {
+				return "", "", "", fmt.Errorf("failed to extract exiftool %s: %w", auxDir, err)
+			}
+		} else if auxRequired {
+			if statErr != nil {
+				return "", "", "", fmt.Errorf("failed to locate embedded exiftool %s: %w", auxDir, statErr)
+			}
+			return "", "", "", fmt.Errorf("embedded exiftool %s is not a directory", auxDir)
 		}
 	}
 
