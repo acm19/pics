@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -99,5 +100,60 @@ func TestJpegCompressor_CompressFile_NonexistentFile(t *testing.T) {
 
 	if err == nil {
 		t.Error("Expected error for nonexistent file, got nil")
+	}
+}
+
+func TestJpegCompressor_CompressFile_LeadingDashFilename(t *testing.T) {
+	if _, err := exec.LookPath("jpegoptim"); err != nil {
+		t.Skip("jpegoptim not installed, skipping test")
+	}
+
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+
+	dashFile := "-leading-dash.jpg"
+	createTestJPEG(t, dashFile)
+
+	compressor := NewImageCompressor()
+	if err := compressor.CompressFile(dashFile, 50); err != nil {
+		t.Fatalf("Expected leading-dash filename to compress cleanly with '--' separator, got: %v", err)
+	}
+
+	data, err := os.ReadFile(dashFile)
+	if err != nil {
+		t.Fatalf("Failed to read compressed file: %v", err)
+	}
+	if !isValidJPEG(data) {
+		t.Error("Compressed file is not a valid JPEG")
+	}
+}
+
+func TestJpegCompressor_CompressFile_PassesEndOfOptionsSeparator(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell wrapper")
+	}
+	tmpDir := t.TempDir()
+	argsFile := filepath.Join(tmpDir, "args.txt")
+	fakeBin := filepath.Join(tmpDir, "fake_jpegoptim.sh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + argsFile + "\"\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0755); err != nil {
+		t.Fatalf("Failed to write fake jpegoptim script: %v", err)
+	}
+
+	target := filepath.Join(tmpDir, "-flag-like.jpg")
+	createTestJPEG(t, target)
+
+	compressor := NewImageCompressorWithPath(fakeBin)
+	if err := compressor.CompressFile(target, 75); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	got, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("Failed to read captured args: %v", err)
+	}
+	want := "-m75\n-p\n--\n" + target + "\n"
+	if string(got) != want {
+		t.Errorf("Expected args %q, got %q", want, string(got))
 	}
 }
