@@ -5,13 +5,13 @@ BINARY_NAME_UI=pics-ui
 
 # Tool versions
 # renovate: datasource=go depName=github.com/goreleaser/goreleaser/v2
-GORELEASER_VERSION=v2.8.2
+GORELEASER_VERSION=v2.20.7
 # renovate: datasource=go depName=github.com/wailsapp/wails/v2
-WAILS_VERSION=v2.17.1
+WAILS_VERSION=v2.17.8
 # renovate: datasource=github-tags depName=exiftool/exiftool versioning=loose
-EXIFTOOL_VERSION=13.71
+EXIFTOOL_VERSION=13.72
 # renovate: datasource=github-releases depName=tjko/jpegoptim extractVersion=^v(?<version>.*)$
-JPEGOPTIM_VERSION=1.5.6
+JPEGOPTIM_VERSION=1.5.7
 # Windows jpegoptim builds from XhmikosR/jpegoptim-windows use toolchain-specific asset names
 # (not managed by tjko/jpegoptim bumps so Windows asset filenames never silently 404).
 JPEGOPTIM_WINDOWS_VERSION=1.5.6-rel1
