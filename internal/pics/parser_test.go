@@ -1,6 +1,7 @@
 package pics
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -805,5 +806,75 @@ func TestMediaParser_CopyAndCompressFiles_MultipleErrorsNoDeadlock(t *testing.T)
 				t.Fatal("copyAndCompressFiles deadlocked when copy errors exceeded worker count")
 			}
 		})
+	}
+}
+
+type failingWriteCloser struct {
+	buf      bytes.Buffer
+	writeErr error
+	closeErr error
+	closed   bool
+}
+
+func (f *failingWriteCloser) Write(p []byte) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	return f.buf.Write(p)
+}
+
+func (f *failingWriteCloser) Close() error {
+	f.closed = true
+	return f.closeErr
+}
+
+func TestCopyAndClose(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		dst := &failingWriteCloser{}
+		n, err := copyAndClose(dst, strings.NewReader("hello"))
+		if err != nil {
+			t.Fatalf("Expected no error, got: %v", err)
+		}
+		if n != 5 || dst.buf.String() != "hello" || !dst.closed {
+			t.Errorf("Unexpected result: n=%d buf=%q closed=%v", n, dst.buf.String(), dst.closed)
+		}
+	})
+
+	t.Run("write error still closes destination", func(t *testing.T) {
+		writeErr := errors.New("disk full")
+		dst := &failingWriteCloser{writeErr: writeErr, closeErr: errors.New("close failed")}
+		_, err := copyAndClose(dst, strings.NewReader("hello"))
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("Expected write error %v, got: %v", writeErr, err)
+		}
+		if !dst.closed {
+			t.Error("Expected destination to be closed even after write error")
+		}
+	})
+
+	t.Run("close error is returned", func(t *testing.T) {
+		closeErr := errors.New("flush failed")
+		dst := &failingWriteCloser{closeErr: closeErr}
+		_, err := copyAndClose(dst, strings.NewReader("hello"))
+		if !errors.Is(err, closeErr) {
+			t.Fatalf("Expected close error %v, got: %v", closeErr, err)
+		}
+		if !dst.closed {
+			t.Error("Expected destination Close to be called")
+		}
+	})
+}
+
+func TestCopyFilePreserveTime_CopyError(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Opening a directory succeeds on Linux, while io.Copy fails with EISDIR.
+	srcDir := createSubdir(t, tmpDir, "dir_as_source")
+	dstPath := filepath.Join(tmpDir, "destination.txt")
+
+	if err := copyFilePreserveTime(srcDir, dstPath); err == nil {
+		t.Error("Expected error when copying from a directory")
+	}
+	if _, statErr := os.Stat(dstPath); !os.IsNotExist(statErr) {
+		t.Errorf("Expected partial destination file %s to be removed on copy failure, stat err: %v", dstPath, statErr)
 	}
 }
