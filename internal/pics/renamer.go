@@ -133,6 +133,53 @@ func (r *fileRenamer) readOriginalSortKey(filePath string) string {
 	return filepath.Base(filePath)
 }
 
+// verifyNoTargetCollisions ensures no planned target path would overwrite an existing entry
+// (including dangling or redirected symlinks) that is not itself being moved in this plan.
+func verifyNoTargetCollisions(plan []RenamedFile) error {
+	var allSourceInfos []os.FileInfo
+	var sourcesByBase map[string][]os.FileInfo
+	for _, p := range plan {
+		targetInfo, err := os.Lstat(p.NewPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("failed to check target path %s: %w", p.NewPath, err)
+		}
+		if allSourceInfos == nil {
+			allSourceInfos = make([]os.FileInfo, 0, len(plan))
+			sourcesByBase = make(map[string][]os.FileInfo, len(plan))
+			for _, src := range plan {
+				if info, statErr := os.Lstat(src.OldPath); statErr == nil {
+					allSourceInfos = append(allSourceInfos, info)
+					key := strings.ToLower(filepath.Base(src.OldPath))
+					sourcesByBase[key] = append(sourcesByBase[key], info)
+				}
+			}
+		}
+		isSource := false
+		// Check matching lowercased basename bucket first for O(1) common-case lookup
+		for _, srcInfo := range sourcesByBase[strings.ToLower(filepath.Base(p.NewPath))] {
+			if os.SameFile(srcInfo, targetInfo) {
+				isSource = true
+				break
+			}
+		}
+		if !isSource {
+			for _, srcInfo := range allSourceInfos {
+				if os.SameFile(srcInfo, targetInfo) {
+					isSource = true
+					break
+				}
+			}
+		}
+		if !isSource {
+			return fmt.Errorf("target file already exists: %s", p.NewPath)
+		}
+	}
+	return nil
+}
+
 // renameFilesWithPatternInDir is the internal implementation
 func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName string, filter fileFilter, progressChan chan<- ProgressEvent) ([]RenamedFile, error) {
 	entries, err := os.ReadDir(sourceDir)
@@ -191,6 +238,19 @@ func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName
 		}
 		return filesWithDates[i].date.Before(filesWithDates[j].date)
 	})
+
+	plan := make([]RenamedFile, len(filesWithDates))
+	for i, fileData := range filesWithDates {
+		ext := strings.ToLower(filepath.Ext(fileData.path))
+		newFileName := fmt.Sprintf("%s_%05d%s", baseName, i+1, ext)
+		plan[i] = RenamedFile{
+			OldPath: fileData.path,
+			NewPath: filepath.Join(targetDir, newFileName),
+		}
+	}
+	if err := verifyNoTargetCollisions(plan); err != nil {
+		return nil, err
+	}
 
 	// Two-phase rename to avoid overwrites when reordering files (or recovering from leftover temp files)
 	totalFiles := len(filesWithDates)

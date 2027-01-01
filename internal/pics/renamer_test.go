@@ -539,3 +539,100 @@ func TestFileRenamer_SameDateAndSameOriginalFileNameFallsBackToPath(t *testing.T
 		t.Errorf("Expected path tie-break order [fileA, fileB], got %+v", mappings)
 	}
 }
+
+func TestFileRenamer_MoveAndRenameFilesWithPattern_RejectsExistingTarget(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir := filepath.Join(tmpDir, "source")
+	targetDir := filepath.Join(tmpDir, "target")
+	if err := os.MkdirAll(sourceDir, 0755); err != nil {
+		t.Fatalf("Failed to create source directory: %v", err)
+	}
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		t.Fatalf("Failed to create target directory: %v", err)
+	}
+
+	existingTarget := filepath.Join(targetDir, "vid_00001.mov")
+	if err := os.WriteFile(existingTarget, []byte("existing video content"), 0644); err != nil {
+		t.Fatalf("Failed to create existing target file: %v", err)
+	}
+	srcFile := createFile(t, sourceDir, "new_video.mov")
+
+	renamer := NewFileRenamer(createTestExiftool(t))
+	ext := NewExtensions()
+	_, err := renamer.MoveAndRenameFilesWithPattern(sourceDir, targetDir, "vid", ext.IsVideo, nil)
+	if err == nil {
+		t.Fatal("Expected error when target file already exists, got nil")
+	}
+
+	// Existing target must not be clobbered, source must remain untouched
+	got, readErr := os.ReadFile(existingTarget)
+	if readErr != nil {
+		t.Fatalf("Failed to read existing target: %v", readErr)
+	}
+	if string(got) != "existing video content" {
+		t.Errorf("Existing target was clobbered: got %q", string(got))
+	}
+	assertFileExists(t, srcFile)
+
+	// Dangling symlink and symlink pointing to source must both be rejected by os.Lstat
+	t.Run("rejects dangling symlink and symlink to source", func(t *testing.T) {
+		danglingDir := filepath.Join(tmpDir, "dangling_target")
+		if err := os.MkdirAll(danglingDir, 0755); err != nil {
+			t.Fatalf("Failed to create dangling_target: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(tmpDir, "nowhere.mov"), filepath.Join(danglingDir, "vid_00001.mov")); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+		if _, err := renamer.MoveAndRenameFilesWithPattern(sourceDir, danglingDir, "vid", ext.IsVideo, nil); err == nil {
+			t.Fatal("Expected error when target path is a dangling symlink")
+		}
+
+		aliasDir := filepath.Join(tmpDir, "alias_target")
+		if err := os.MkdirAll(aliasDir, 0755); err != nil {
+			t.Fatalf("Failed to create alias_target: %v", err)
+		}
+		if err := os.Symlink(srcFile, filepath.Join(aliasDir, "vid_00001.mov")); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+		if _, err := renamer.MoveAndRenameFilesWithPattern(sourceDir, aliasDir, "vid", ext.IsVideo, nil); err == nil {
+			t.Fatal("Expected error when target path is a symlink pointing to a source file")
+		}
+	})
+
+	// Non-IsNotExist Lstat error (ENOTDIR via regular file as targetDir) must return error cleanly
+	notADir := filepath.Join(tmpDir, "not_a_dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0644); err != nil {
+		t.Fatalf("Failed to create not_a_dir: %v", err)
+	}
+	if _, err := renamer.MoveAndRenameFilesWithPattern(sourceDir, notADir, "vid", ext.IsVideo, nil); err == nil {
+		t.Fatal("Expected error when target path Lstat fails with ENOTDIR")
+	}
+	assertFileExists(t, srcFile)
+}
+
+func TestVerifyNoTargetCollisions_LstatErrorAndHardLinkSameFile(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	notADir := filepath.Join(tmpDir, "not_a_dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0644); err != nil {
+		t.Fatalf("Failed to create not_a_dir: %v", err)
+	}
+	if err := verifyNoTargetCollisions([]RenamedFile{{
+		OldPath: filepath.Join(tmpDir, "src.jpg"),
+		NewPath: filepath.Join(notADir, "dst.jpg"),
+	}}); err == nil {
+		t.Fatal("Expected Lstat error when target parent is a regular file")
+	}
+
+	srcPath := createFile(t, tmpDir, "source_a.jpg")
+	hardLinkPath := filepath.Join(tmpDir, "alias_b.jpg")
+	if err := os.Link(srcPath, hardLinkPath); err != nil {
+		t.Skipf("Skipping hard-link assertion: %v", err)
+	}
+	if err := verifyNoTargetCollisions([]RenamedFile{{
+		OldPath: srcPath,
+		NewPath: hardLinkPath,
+	}}); err != nil {
+		t.Fatalf("Expected hard-linked source/target to be recognised as same file, got: %v", err)
+	}
+}
