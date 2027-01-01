@@ -99,7 +99,8 @@
   <h2>Restore from S3</h2>
   <p class="description">
     Download and extract <code>tar.gz</code> archives (including <code>videos/</code> and <code>live_videos/</code>)
-    from an S3 bucket to a local directory. Archives in Glacier / Deep Archive must be thawed first.
+    from an S3 bucket to a local directory. Archives in Glacier / Deep Archive must be thawed first using the
+    <strong>Thaw from Glacier</strong> tab.
   </p>
 
   <div class="form">

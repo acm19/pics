@@ -3,6 +3,7 @@
   import Parse from './lib/components/Parse.svelte';
   import Rename from './lib/components/Rename.svelte';
   import Backup from './lib/components/Backup.svelte';
+  import Thaw from './lib/components/Thaw.svelte';
   import Restore from './lib/components/Restore.svelte';
   import { GetVersion } from '../bindings/github.com/acm19/pics/apps/ui/app.js';
   import { activeOperation } from './lib/operationStore.js';
@@ -14,6 +15,7 @@
     { id: 'parse', label: 'Parse & Organise' },
     { id: 'rename', label: 'Rename Directory' },
     { id: 'backup', label: 'Backup to S3' },
+    { id: 'thaw', label: 'Thaw from Glacier' },
     { id: 'restore', label: 'Restore from S3' },
   ];
 
@@ -56,6 +58,9 @@
     </div>
     <div class="tab-panel" hidden={activeTab !== 'backup'}>
       <Backup />
+    </div>
+    <div class="tab-panel" hidden={activeTab !== 'thaw'}>
+      <Thaw />
     </div>
     <div class="tab-panel" hidden={activeTab !== 'restore'}>
       <Restore />
