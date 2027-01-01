@@ -1064,3 +1064,40 @@ func TestMediaParser_Parse_CollidingSubdirNamesPreserved(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaParser_Parse_RejectsEmptyDirectories(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+	p := createTestParser(t)
+
+	if err := p.Parse("", targetDir, testParseOptions); err == nil {
+		t.Error("Expected error for empty source directory")
+	}
+	if err := p.Parse("   ", targetDir, testParseOptions); err == nil {
+		t.Error("Expected error for whitespace-only source directory")
+	}
+	if err := p.Parse(sourceDir, "", testParseOptions); err == nil {
+		t.Error("Expected error for empty target directory")
+	}
+	if err := p.Parse(sourceDir, "   ", testParseOptions); err == nil {
+		t.Error("Expected error for whitespace-only target directory")
+	}
+}
+
+func TestMediaParser_Parse_CleansUncleanPaths(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	createMediaFile(t, sourceDir, "photo.jpg", testDate)
+
+	p := createTestParser(t)
+	uncleanSource := sourceDir + string(filepath.Separator) + "." + string(filepath.Separator)
+	uncleanTarget := targetDir + string(filepath.Separator) + string(filepath.Separator)
+
+	if err := p.Parse(uncleanSource, uncleanTarget, testParseOptions); err != nil {
+		t.Fatalf("Expected Parse with unclean paths to succeed, got: %v", err)
+	}
+
+	assertMediaFileExists(t, filepath.Join(targetDir, "2023 06 June 15", "2023_06_June_15_00001.jpg"))
+}

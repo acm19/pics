@@ -42,12 +42,18 @@ func NewMediaParser(jpegoptimPath string, organiser FileOrganiser, exifWriter Ex
 
 // Parse processes media files from source to target directory
 func (p *mediaParser) Parse(sourceDir, targetDir string, opts ParseOptions) error {
+	if strings.TrimSpace(sourceDir) == "" {
+		return fmt.Errorf("SOURCE_DIR must not be empty")
+	}
+	if strings.TrimSpace(targetDir) == "" {
+		return fmt.Errorf("TARGET_DIR must not be empty")
+	}
 	if err := p.stats.ValidateDirectories(sourceDir, targetDir); err != nil {
 		return err
 	}
 
-	sourceDir = strings.TrimSuffix(sourceDir, "/")
-	targetDir = strings.TrimSuffix(targetDir, "/")
+	sourceDir = filepath.Clean(sourceDir)
+	targetDir = filepath.Clean(targetDir)
 
 	// Create unique temporary directory in system temp with random suffix
 	tmpTarget, err := os.MkdirTemp("", "pics-*")
