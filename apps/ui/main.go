@@ -50,14 +50,14 @@ func newWailsApp(picsApp *App) *application.App {
 
 func main() {
 	// Extract embedded binaries on startup
-	exiftoolPath, jpegoptimPath, err := extractBinariesFn()
+	exiftoolPath, jpegoptimPath, toolsDir, err := extractBinariesFn()
 	if err != nil {
 		fatalFn("Failed to extract binaries: %v", err)
 		return
 	}
 
 	// Create application service instance with extracted binary paths
-	picsApp := newAppFn(exiftoolPath, jpegoptimPath)
+	picsApp := newAppFn(exiftoolPath, jpegoptimPath, toolsDir)
 
 	// Create and run Wails v3 application
 	if err := runWailsAppFn(newWailsApp(picsApp)); err != nil {

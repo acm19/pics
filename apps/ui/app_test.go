@@ -45,18 +45,19 @@ func (f *fakeBackup) RestoreDirectories(ctx context.Context, bucket, targetDir s
 func newTestAppWithAvailableExiftool(t *testing.T) *App {
 	t.Helper()
 	if etPath, err := exec.LookPath("exiftool"); err == nil {
-		app := NewApp(etPath, "")
+		app := NewApp(etPath, "", "")
 		if app.exiftool != nil {
 			t.Cleanup(func() { _ = app.ServiceShutdown() })
 			return app
 		}
 	}
 
-	etPath, joPath, err := ExtractBinaries()
+	etPath, joPath, toolsDir, err := ExtractBinaries()
 	if err != nil {
 		t.Skipf("skipping test: exiftool not on PATH and bundled extraction failed: %v", err)
 	}
-	app := NewApp(etPath, joPath)
+	t.Cleanup(func() { _ = os.RemoveAll(toolsDir) })
+	app := NewApp(etPath, joPath, toolsDir)
 	if app.exiftool == nil {
 		t.Skip("skipping test: bundled exiftool failed to initialise")
 	}
@@ -76,15 +77,17 @@ func writeMinimalJPEG(t *testing.T, path string) {
 }
 
 func TestApp_ServiceShutdownClosesExiftool(t *testing.T) {
+	var toolsDir string
 	etPath, err := exec.LookPath("exiftool")
 	if err != nil {
-		etPath, _, err = ExtractBinaries()
+		etPath, _, toolsDir, err = ExtractBinaries()
 		if err != nil {
 			t.Skipf("skipping test: exiftool unavailable: %v", err)
 		}
+		t.Cleanup(func() { _ = os.RemoveAll(toolsDir) })
 	}
 
-	app := NewApp(etPath, "")
+	app := NewApp(etPath, "", toolsDir)
 	if app.exiftool == nil {
 		t.Skip("skipping test: exiftool failed to initialise")
 	}
@@ -101,7 +104,7 @@ func TestApp_ServiceShutdownClosesExiftool(t *testing.T) {
 
 func TestApp_ServiceShutdownEdgeCases(t *testing.T) {
 	t.Run("shutdown without prior startup does not block or panic", func(t *testing.T) {
-		fresh := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "")
+		fresh := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "", "")
 		if err := fresh.ServiceShutdown(); err != nil {
 			t.Fatalf("ServiceShutdown on unstarted app returned unexpected error: %v", err)
 		}
@@ -113,15 +116,17 @@ func TestApp_ServiceShutdownEdgeCases(t *testing.T) {
 	})
 
 	t.Run("shutdown propagates exiftool close error and stays idempotent", func(t *testing.T) {
+		var toolsDir string
 		etPath, err := exec.LookPath("exiftool")
 		if err != nil {
-			etPath, _, err = ExtractBinaries()
+			etPath, _, toolsDir, err = ExtractBinaries()
 			if err != nil {
 				t.Skipf("skipping test: exiftool unavailable: %v", err)
 			}
+			t.Cleanup(func() { _ = os.RemoveAll(toolsDir) })
 		}
 
-		app := NewApp(etPath, "")
+		app := NewApp(etPath, "", toolsDir)
 		if app.exiftool == nil {
 			t.Skip("skipping test: exiftool failed to initialise")
 		}
@@ -139,7 +144,7 @@ func TestApp_ServiceShutdownEdgeCases(t *testing.T) {
 }
 
 func TestApp_NewWailsAppSelectDirectoryAndVersion(t *testing.T) {
-	picsApp := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "")
+	picsApp := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "", "")
 
 	if _, err := picsApp.SelectDirectory(); err == nil || !strings.Contains(err.Error(), "not initialised") {
 		t.Fatalf("Expected uninitialised error when Wails app is nil, got: %v", err)
@@ -228,8 +233,8 @@ func TestMainEntryPoint(t *testing.T) {
 
 	t.Run("happy path wires binaries and runs Wails app", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		extractBinariesFn = func() (string, string, error) {
-			return filepath.Join(tmpDir, "missing-exiftool"), filepath.Join(tmpDir, "missing-jpegoptim"), nil
+		extractBinariesFn = func() (string, string, string, error) {
+			return filepath.Join(tmpDir, "missing-exiftool"), filepath.Join(tmpDir, "missing-jpegoptim"), tmpDir, nil
 		}
 		var ranApp *application.App
 		runWailsAppFn = func(app *application.App) error {
@@ -248,8 +253,8 @@ func TestMainEntryPoint(t *testing.T) {
 	})
 
 	t.Run("extraction failure reports fatal error", func(t *testing.T) {
-		extractBinariesFn = func() (string, string, error) {
-			return "", "", errors.New("extract boom")
+		extractBinariesFn = func() (string, string, string, error) {
+			return "", "", "", errors.New("extract boom")
 		}
 		runCalled := false
 		runWailsAppFn = func(*application.App) error {
@@ -273,12 +278,12 @@ func TestMainEntryPoint(t *testing.T) {
 
 	t.Run("run failure shuts down service and reports fatal error", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		extractBinariesFn = func() (string, string, error) {
-			return filepath.Join(tmpDir, "missing-exiftool"), filepath.Join(tmpDir, "missing-jpegoptim"), nil
+		extractBinariesFn = func() (string, string, string, error) {
+			return filepath.Join(tmpDir, "missing-exiftool"), filepath.Join(tmpDir, "missing-jpegoptim"), tmpDir, nil
 		}
 		var createdApp *App
-		newAppFn = func(exiftoolPath, jpegoptimPath string) *App {
-			createdApp = NewApp(exiftoolPath, jpegoptimPath)
+		newAppFn = func(exiftoolPath, jpegoptimPath, toolsDir string) *App {
+			createdApp = NewApp(exiftoolPath, jpegoptimPath, toolsDir)
 			return createdApp
 		}
 		runWailsAppFn = func(*application.App) error {
@@ -308,7 +313,7 @@ func TestMainEntryPoint(t *testing.T) {
 
 func TestApp_ConcurrentOperationRejectedAndShutdownSafe(t *testing.T) {
 	srcDir := t.TempDir()
-	app := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "")
+	app := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "", "")
 	if err := app.ServiceStartup(context.Background(), application.ServiceOptions{}); err != nil {
 		t.Fatalf("ServiceStartup failed: %v", err)
 	}
@@ -395,7 +400,7 @@ func TestApp_ConcurrentOperationRejectedAndShutdownSafe(t *testing.T) {
 }
 
 func TestApp_NilExiftoolRejectedBeforeShutdown(t *testing.T) {
-	app := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "")
+	app := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "", "")
 	if err := app.Parse(ParseOptions{SourceDir: t.TempDir(), TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
 		t.Fatalf("Expected exiftool unavailable error from Parse, got: %v", err)
 	}
@@ -544,7 +549,7 @@ type emittedEvent struct {
 func newTestAppWithInvalidExiftool(t *testing.T) *App {
 	t.Helper()
 	tmpDir := t.TempDir()
-	app := NewApp(filepath.Join(tmpDir, "missing-exiftool"), filepath.Join(tmpDir, "missing-jpegoptim"))
+	app := NewApp(filepath.Join(tmpDir, "missing-exiftool"), filepath.Join(tmpDir, "missing-jpegoptim"), "")
 	app.emitEvent = func(string, any) {}
 	return app
 }
@@ -1182,4 +1187,17 @@ func TestApp_ThawRejectsDuringShutdown(t *testing.T) {
 	if err := app.Thaw(ThawOptions{Bucket: "my-bucket"}); err == nil {
 		t.Fatal("Expected Thaw to fail after shutdown")
 	}
+}
+
+func TestApp_ServiceShutdownCleansToolsDir(t *testing.T) {
+	toolsDir := t.TempDir()
+	app := NewApp(filepath.Join(toolsDir, "missing-exiftool"), filepath.Join(toolsDir, "missing-jpegoptim"), toolsDir)
+	if err := app.ServiceShutdown(); err != nil {
+		t.Fatalf("ServiceShutdown returned unexpected error: %v", err)
+	}
+	if _, err := os.Stat(toolsDir); !os.IsNotExist(err) {
+		t.Errorf("Expected toolsDir %s to be removed on shutdown", toolsDir)
+	}
+	app.cleanupToolsDir()
+	(&App{}).cleanupToolsDir()
 }
