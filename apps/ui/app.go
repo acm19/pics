@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +17,10 @@ import (
 )
 
 const (
+	minJPEGQuality            = 1
+	maxJPEGQuality            = 100
+	minMaxConcurrency         = 1
+	maxMaxConcurrency         = 500
 	defaultBackupConcurrency  = 10
 	defaultRestoreConcurrency = 10
 
@@ -230,6 +237,27 @@ type ParseOptions struct {
 
 // Parse processes media files from source to target directory.
 func (a *App) Parse(opts ParseOptions) error {
+	sourceDir, err := validateExistingDir(opts.SourceDir, "source")
+	if err != nil {
+		return err
+	}
+	targetDir, err := validateExistingDir(opts.TargetDir, "target")
+	if err != nil {
+		return err
+	}
+
+	if opts.CompressJPEGs {
+		if opts.JPEGQuality < minJPEGQuality || opts.JPEGQuality > maxJPEGQuality {
+			return fmt.Errorf("JPEG quality must be between %d and %d, got %d", minJPEGQuality, maxJPEGQuality, opts.JPEGQuality)
+		}
+	} else if opts.JPEGQuality != 0 && (opts.JPEGQuality < minJPEGQuality || opts.JPEGQuality > maxJPEGQuality) {
+		return fmt.Errorf("JPEG quality must be between %d and %d, got %d", minJPEGQuality, maxJPEGQuality, opts.JPEGQuality)
+	}
+
+	if opts.MaxConcurrency < minMaxConcurrency || opts.MaxConcurrency > maxMaxConcurrency {
+		return fmt.Errorf("max concurrency must be between %d and %d, got %d", minMaxConcurrency, maxMaxConcurrency, opts.MaxConcurrency)
+	}
+
 	_, finishOp, err := a.beginOperation()
 	if err != nil {
 		return err
@@ -241,15 +269,21 @@ func (a *App) Parse(opts ParseOptions) error {
 		return err
 	}
 
-	logger.Info("Starting parse operation", "source", opts.SourceDir, "target", opts.TargetDir)
+	logger.Info("Starting parse operation", "source", sourceDir, "target", targetDir)
 
+	// Create file organiser with shared exiftool instance
 	organiser := pics.NewFileOrganiser(et)
+
+	// Create EXIF writer with shared exiftool instance
 	exifWriter := pics.NewExifWriter(et)
+
+	// Create media parser with custom binary paths, organiser, and EXIF writer
 	parser := pics.NewMediaParser(a.jpegoptimPath, organiser, exifWriter)
 
 	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "parse")
 	defer stopProgress()
 
+	// Create parse options with per-operation progress channel
 	parseOpts := pics.ParseOptions{
 		CompressJPEGs:  opts.CompressJPEGs,
 		JPEGQuality:    opts.JPEGQuality,
@@ -258,7 +292,8 @@ func (a *App) Parse(opts ParseOptions) error {
 		ProgressChan:   progressChan,
 	}
 
-	if err := parser.Parse(opts.SourceDir, opts.TargetDir, parseOpts); err != nil {
+	// Execute parse; deferred stopProgress flushes all progress events before finishOp runs
+	if err := parser.Parse(sourceDir, targetDir, parseOpts); err != nil {
 		logger.Error("Parse operation failed", "error", err)
 		return err
 	}
@@ -275,13 +310,23 @@ type BackupOptions struct {
 
 // Backup creates tar.gz archives and uploads them to S3.
 func (a *App) Backup(opts BackupOptions) error {
+	sourceDir, err := validateExistingDir(opts.SourceDir, "source")
+	if err != nil {
+		return err
+	}
+
+	bucket := strings.TrimSpace(opts.Bucket)
+	if bucket == "" {
+		return fmt.Errorf("S3 bucket name is required")
+	}
+
 	opCtx, finishOp, err := a.beginOperation()
 	if err != nil {
 		return err
 	}
 	defer finishOp()
 
-	logger.Info("Starting backup operation", "source", opts.SourceDir, "bucket", opts.Bucket)
+	logger.Info("Starting backup operation", "source", sourceDir, "bucket", bucket)
 
 	backup, err := a.createBackup(opCtx)
 	if err != nil {
@@ -292,7 +337,7 @@ func (a *App) Backup(opts BackupOptions) error {
 	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "backup")
 	defer stopProgress()
 
-	if err := backup.BackupDirectories(opCtx, opts.SourceDir, opts.Bucket, defaultBackupConcurrency, progressChan); err != nil {
+	if err := backup.BackupDirectories(opCtx, sourceDir, bucket, defaultBackupConcurrency, progressChan); err != nil {
 		logger.Error("Backup operation failed", "error", err)
 		return err
 	}
@@ -311,22 +356,19 @@ type RestoreOptions struct {
 
 // Restore downloads and extracts archives from S3.
 func (a *App) Restore(opts RestoreOptions) error {
-	filter := pics.RestoreFilter{}
-	if opts.FromFilter != "" {
-		year, month, err := parseYearMonth(opts.FromFilter)
-		if err != nil {
-			return fmt.Errorf("invalid FROM filter (expected YYYY or MM/YYYY): %w", err)
-		}
-		filter.FromYear = year
-		filter.FromMonth = month
+	bucket := strings.TrimSpace(opts.Bucket)
+	if bucket == "" {
+		return fmt.Errorf("S3 bucket name is required")
 	}
-	if opts.ToFilter != "" {
-		year, month, err := parseYearMonth(opts.ToFilter)
-		if err != nil {
-			return fmt.Errorf("invalid TO filter (expected YYYY or MM/YYYY): %w", err)
-		}
-		filter.ToYear = year
-		filter.ToMonth = month
+
+	targetDir, err := validateExistingDir(opts.TargetDir, "target")
+	if err != nil {
+		return err
+	}
+
+	filter, err := parseRestoreFilter(opts.FromFilter, opts.ToFilter)
+	if err != nil {
+		return err
 	}
 
 	opCtx, finishOp, err := a.beginOperation()
@@ -335,7 +377,11 @@ func (a *App) Restore(opts RestoreOptions) error {
 	}
 	defer finishOp()
 
-	logger.Info("Starting restore operation", "bucket", opts.Bucket, "target", opts.TargetDir, "from", opts.FromFilter, "to", opts.ToFilter)
+	logger.Info("Starting restore operation",
+		"bucket", bucket,
+		"target", targetDir,
+		"from", strings.TrimSpace(opts.FromFilter),
+		"to", strings.TrimSpace(opts.ToFilter))
 
 	backup, err := a.createBackup(opCtx)
 	if err != nil {
@@ -346,7 +392,7 @@ func (a *App) Restore(opts RestoreOptions) error {
 	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "restore")
 	defer stopProgress()
 
-	if err := backup.RestoreDirectories(opCtx, opts.Bucket, opts.TargetDir, filter, defaultRestoreConcurrency, progressChan); err != nil {
+	if err := backup.RestoreDirectories(opCtx, bucket, targetDir, filter, defaultRestoreConcurrency, progressChan); err != nil {
 		logger.Error("Restore operation failed", "error", err)
 		return err
 	}
@@ -361,11 +407,29 @@ type RenameOptions struct {
 	NewName   string `json:"newName"`
 }
 
-// Rename renames a date-based directory and its images.
-func (a *App) Rename(opts RenameOptions) error {
+// Rename renames a date-based directory and its media files, returning the updated directory path.
+func (a *App) Rename(opts RenameOptions) (string, error) {
+	dir, err := validateExistingDir(opts.Directory, "directory")
+	if err != nil {
+		return "", err
+	}
+
+	if strings.ContainsAny(opts.NewName, "/\\\x00") {
+		return "", fmt.Errorf("new name must not contain path separators or NUL bytes")
+	}
+	newName := strings.Join(strings.Fields(opts.NewName), " ")
+	if newName == "." || newName == ".." {
+		return "", fmt.Errorf("invalid directory name %q", opts.NewName)
+	}
+
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve directory path: %w", err)
+	}
+
 	_, finishOp, err := a.beginOperation()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer finishOp()
 
@@ -374,21 +438,22 @@ func (a *App) Rename(opts RenameOptions) error {
 	renamer := a.renamer
 	a.opMu.Unlock()
 	if et == nil {
-		return fmt.Errorf("exiftool is not available")
+		return "", fmt.Errorf("exiftool is not available")
 	}
 	if renamer == nil {
-		return fmt.Errorf("directory renamer is not available")
+		return "", fmt.Errorf("directory renamer is not available")
 	}
 
-	logger.Info("Starting rename operation", "directory", opts.Directory, "newName", opts.NewName)
+	logger.Info("Starting rename operation", "directory", absDir, "newName", newName)
 
-	if err := renamer.RenameDirectory(opts.Directory, opts.NewName); err != nil {
+	if err := renamer.RenameDirectory(absDir, newName); err != nil {
 		logger.Error("Rename operation failed", "error", err)
-		return err
+		return "", err
 	}
 
-	logger.Info("Rename operation completed successfully")
-	return nil
+	newDirPath := computeRenamedDirPath(absDir, newName)
+	logger.Info("Rename operation completed successfully", "newPath", newDirPath)
+	return newDirPath, nil
 }
 
 // SelectDirectory opens a native directory selection dialogue.
@@ -425,6 +490,86 @@ func (a *App) SelectDirectory() (string, error) {
 // GetVersion returns the application version.
 func (a *App) GetVersion() string {
 	return version
+}
+
+// validateExistingDir ensures the provided path is non-empty, exists, and is a directory.
+func validateExistingDir(rawPath, label string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s directory is required", label)
+	}
+
+	cleaned := filepath.Clean(trimmed)
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%s directory does not exist: %w", label, err)
+		}
+		return "", fmt.Errorf("cannot access %s directory: %w", label, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s path is not a directory: %s", label, cleaned)
+	}
+
+	return cleaned, nil
+}
+
+// parseRestoreFilter parses and validates optional FROM and TO filters and verifies from <= to.
+func parseRestoreFilter(fromRaw, toRaw string) (pics.RestoreFilter, error) {
+	filter := pics.RestoreFilter{}
+	fromStr := strings.TrimSpace(fromRaw)
+	toStr := strings.TrimSpace(toRaw)
+
+	if fromStr != "" {
+		year, month, err := parseYearMonth(fromStr)
+		if err != nil {
+			return filter, fmt.Errorf("invalid FROM filter (expected YYYY or MM/YYYY): %w", err)
+		}
+		filter.FromYear = year
+		filter.FromMonth = month
+	}
+
+	if toStr != "" {
+		year, month, err := parseYearMonth(toStr)
+		if err != nil {
+			return filter, fmt.Errorf("invalid TO filter (expected YYYY or MM/YYYY): %w", err)
+		}
+		filter.ToYear = year
+		filter.ToMonth = month
+	}
+
+	// Reject inverted ranges when both bounds are set, treating year-only
+	// bounds as January (from) to December (to).
+	if filter.FromYear > 0 && filter.ToYear > 0 {
+		fromMonth := filter.FromMonth
+		if fromMonth == 0 {
+			fromMonth = 1
+		}
+		toMonth := filter.ToMonth
+		if toMonth == 0 {
+			toMonth = 12
+		}
+		if filter.FromYear > filter.ToYear || (filter.FromYear == filter.ToYear && fromMonth > toMonth) {
+			return filter, fmt.Errorf("invalid date range: FROM (%s) must not be after TO (%s)", fromStr, toStr)
+		}
+	}
+
+	return filter, nil
+}
+
+// computeRenamedDirPath mirrors pics.DirectoryRenamer's target path calculation.
+func computeRenamedDirPath(absDir, newName string) string {
+	baseName := filepath.Base(absDir)
+	parts := strings.Fields(baseName)
+	if len(parts) < 4 {
+		return absDir
+	}
+	newDirName := strings.Join(parts[:4], " ")
+	normalisedName := strings.Join(strings.Fields(newName), " ")
+	if normalisedName != "" {
+		newDirName = newDirName + " " + normalisedName
+	}
+	return filepath.Join(filepath.Dir(absDir), newDirName)
 }
 
 // parseYearMonth parses a date string in format "YYYY" or "MM/YYYY".
