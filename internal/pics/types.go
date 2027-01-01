@@ -6,8 +6,10 @@ type ParseOptions struct {
 	CompressJPEGs bool
 	// JPEGQuality is the quality level for JPEG compression (0-100).
 	JPEGQuality int
-	// TempDirName is the name of the temporary directory to use.
-	TempDirName string
+	// TempDir overrides the parent directory where Parse creates its hidden
+	// staging directory (.pics-tmp-*). When empty, Parse stages next to
+	// targetDir (filepath.Dir(targetDir)) so moves stay on the same filesystem.
+	TempDir string
 	// MaxConcurrency is the maximum number of files to process concurrently (0 = unlimited).
 	MaxConcurrency int
 	// ProgressChan is an optional channel for receiving progress events.
@@ -19,7 +21,7 @@ func DefaultParseOptions() ParseOptions {
 	return ParseOptions{
 		CompressJPEGs:  true,
 		JPEGQuality:    50,
-		TempDirName:    "tmp_image",
+		TempDir:        "",
 		MaxConcurrency: 100,
 		ProgressChan:   nil,
 	}

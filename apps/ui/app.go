@@ -310,7 +310,6 @@ func (a *App) Parse(opts ParseOptions) error {
 		CompressJPEGs:  opts.CompressJPEGs,
 		JPEGQuality:    opts.JPEGQuality,
 		MaxConcurrency: opts.MaxConcurrency,
-		TempDirName:    ".pics-temp",
 		ProgressChan:   progressChan,
 	}
 

@@ -123,7 +123,7 @@ pics uninstall-autocomplete
 Autocomplete provides suggestions for:
 - Commands: `parse`, `rename`, `backup`, `thaw`, `restore`
 - Per-command flags:
-  - `parse`: `--compress`, `--rate`
+  - `parse`: `--compress`, `--rate`, `--temp-dir`
   - `backup`: `--max-concurrent`
   - `thaw`: `--max-concurrent`, `--from`, `--to`, `--tier`, `--restore-days`
   - `restore`: `--max-concurrent`, `--from`, `--to`
@@ -150,7 +150,9 @@ make run ARGS="parse /path/to/source /path/to/target --rate 75"
 - `TARGET_DIR` - Directory where organised files will be placed.
 
 **Flags:**
-- `--rate, -r` - JPEG compression quality (0-100, default: 50).
+- `--compress, -c` - Enable JPEG compression (default: true).
+- `--rate, -r` - JPEG compression quality (1-100, default: 50).
+- `--temp-dir` - Parent directory for temporary staging files (default: hidden `.pics-tmp-*` sibling next to `TARGET_DIR` so moves remain atomic on the same filesystem).
 
 ### Rename a date-based directory
 
@@ -308,7 +310,7 @@ Shows major operations:
 
 ```
 time=2025-12-15T10:30:00.000Z level=INFO msg="Starting media parsing" source=/source target=/target
-time=2025-12-15T10:30:01.000Z level=INFO msg="Copying media files" source=/source target=/target/tmp_image
+time=2025-12-15T10:30:01.000Z level=INFO msg="Copying media files" source=/source target=/.pics-tmp-123456
 time=2025-12-15T10:30:05.000Z level=INFO msg="Compressing JPEGs" quality=50
 time=2025-12-15T10:30:10.000Z level=INFO msg="Processing complete"
 ```
@@ -327,9 +329,9 @@ DEBUG=1 ./pics parse /source /target
 
 ```
 time=2025-12-15T10:30:02.000Z level=DEBUG msg="Processing subdirectory" dir=vacation
-time=2025-12-15T10:30:02.000Z level=DEBUG msg="Copying file" from=/source/vacation/IMG_001.JPG to=/target/tmp_image/vacation-IMG_001.JPG
+time=2025-12-15T10:30:02.000Z level=DEBUG msg="Copying file" from=/source/vacation/IMG_001.JPG to=/.pics-tmp-123456/vacation-IMG_001.JPG
 time=2025-12-15T10:30:05.000Z level=DEBUG msg="Found JPEG files" count=42
-time=2025-12-15T10:30:05.000Z level=DEBUG msg="Compressing file" path=/target/tmp_image/vacation-IMG_001.JPG
+time=2025-12-15T10:30:05.000Z level=DEBUG msg="Compressing file" path=/.pics-tmp-123456/vacation-IMG_001.JPG
 ```
 
 ## How It Works

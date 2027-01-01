@@ -71,6 +71,7 @@ var (
 	parseFlags struct {
 		compressJPEGs bool
 		jpegQuality   int
+		tempDir       string
 	}
 	backupFlags struct {
 		maxConcurrent int
@@ -94,6 +95,7 @@ func init() {
 	defaultParse := pics.DefaultParseOptions()
 	parseCmd.Flags().BoolVarP(&parseFlags.compressJPEGs, "compress", "c", defaultParse.CompressJPEGs, "Enable JPEG compression")
 	parseCmd.Flags().IntVarP(&parseFlags.jpegQuality, "rate", "r", defaultParse.JPEGQuality, "JPEG compression quality (1-100)")
+	parseCmd.Flags().StringVar(&parseFlags.tempDir, "temp-dir", defaultParse.TempDir, "Parent directory for temporary staging files (default: sibling of TARGET_DIR)")
 
 	// Backup command flags
 	backupCmd.Flags().IntVarP(&backupFlags.maxConcurrent, "max-concurrent", "c", 5, "Maximum concurrent operations")
@@ -138,6 +140,13 @@ func runParse(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("directory validation failed: %w", err)
 	}
 
+	if cmd != nil && cmd.Flags().Changed("temp-dir") && strings.TrimSpace(parseFlags.tempDir) == "" {
+		return fmt.Errorf("invalid --temp-dir: must not be blank")
+	}
+	if err := pics.ValidateTempDir(sourceDir, parseFlags.tempDir); err != nil {
+		return fmt.Errorf("invalid --temp-dir: %w", err)
+	}
+
 	sourceCount, err := fileStats.GetFileCount(sourceDir)
 	if err != nil {
 		return fmt.Errorf("error counting source files: %w", err)
@@ -158,6 +167,7 @@ func runParse(cmd *cobra.Command, args []string) error {
 	opts := pics.DefaultParseOptions()
 	opts.CompressJPEGs = parseFlags.compressJPEGs
 	opts.JPEGQuality = parseFlags.jpegQuality
+	opts.TempDir = strings.TrimSpace(parseFlags.tempDir)
 
 	logger.Info("Starting media parsing", "source", sourceDir, "target", targetDir)
 	organiser := pics.NewFileOrganiser(et)

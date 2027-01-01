@@ -49,10 +49,16 @@ func (p *mediaParser) Parse(sourceDir, targetDir string, opts ParseOptions) erro
 	sourceDir = strings.TrimSuffix(sourceDir, "/")
 	targetDir = strings.TrimSuffix(targetDir, "/")
 
-	// Create unique temporary directory in system temp with random suffix
-	tmpTarget, err := os.MkdirTemp("", "pics-*")
+	stagingParent, err := resolveStagingParentDir(sourceDir, targetDir, opts.TempDir)
 	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
+		return err
+	}
+
+	// Create unique hidden temporary directory in stagingParent so moves into
+	// targetDir stay atomic on the same filesystem.
+	tmpTarget, err := os.MkdirTemp(stagingParent, ".pics-tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp directory in %s (override with --temp-dir): %w", stagingParent, err)
 	}
 	defer os.RemoveAll(tmpTarget)
 	logger.Info("Created temporary directory", "path", tmpTarget)
@@ -77,6 +83,49 @@ func (p *mediaParser) Parse(sourceDir, targetDir string, opts ParseOptions) erro
 
 	logger.Info("Processing complete")
 	return nil
+}
+
+// ValidateTempDir validates an optional custom temporary staging directory.
+// An empty string selects the default sibling directory next to TARGET_DIR;
+// any non-empty value must refer to an existing directory that is neither
+// equal to nor nested inside sourceDir.
+func ValidateTempDir(sourceDir, tempDir string) error {
+	if tempDir == "" {
+		return nil
+	}
+	trimmed := strings.TrimSpace(tempDir)
+	if trimmed == "" {
+		return fmt.Errorf("temp directory must not be blank")
+	}
+	info, err := os.Stat(trimmed)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("temp directory is not a valid directory: %s", tempDir)
+	}
+	absTemp := resolveDirPath(trimmed)
+	sourceInfo, err := os.Stat(sourceDir)
+	if err == nil {
+		absSource := resolveDirPath(sourceDir)
+		if os.SameFile(sourceInfo, info) || absTemp == absSource || hasAncestorSameFile(absTemp, sourceInfo) || isSubpath(absSource, absTemp) {
+			return fmt.Errorf("temp directory (%s) must not be inside or equal to SOURCE_DIR (%s)", absTemp, absSource)
+		}
+	}
+	return nil
+}
+
+// resolveStagingParentDir returns the parent directory where Parse creates its
+// temporary staging directory. By default it selects filepath.Dir(targetDir) so
+// staging sits next to targetDir on the same filesystem without writing inside
+// targetDir before files are organised. Callers can override this via opts.TempDir.
+func resolveStagingParentDir(sourceDir, targetDir, customTempDir string) (string, error) {
+	if err := ValidateTempDir(sourceDir, customTempDir); err != nil {
+		return "", err
+	}
+	if customTempDir != "" {
+		return resolveDirPath(strings.TrimSpace(customTempDir)), nil
+	}
+
+	absTarget := resolveDirPath(targetDir)
+	return filepath.Dir(absTarget), nil
 }
 
 type fileToProcess struct {
