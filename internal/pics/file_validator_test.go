@@ -107,3 +107,28 @@ func TestIsValidFile_SymlinkToValidFile(t *testing.T) {
 		t.Errorf("Expected no error for symlink to valid file, got: %v", err)
 	}
 }
+
+func TestIsValidFile_DirectoryAndSymlinkToDirectory(t *testing.T) {
+	tmpDir := t.TempDir()
+	subDir := filepath.Join(tmpDir, "subdir")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatalf("Failed to create subdirectory: %v", err)
+	}
+
+	if err := isValidFile(subDir); err == nil {
+		t.Error("Expected error for directory, got nil")
+	}
+
+	symlink := filepath.Join(tmpDir, "dir_link.jpg")
+	if err := os.Symlink(subDir, symlink); err != nil {
+		t.Skipf("Skipping symlink test: %v", err)
+	}
+
+	err := isValidFile(symlink)
+	if err == nil {
+		t.Error("Expected error for symlink to directory, got nil")
+	}
+	if err != nil && err.Error() != "not a regular file" {
+		t.Errorf("Expected error %q, got %q", "not a regular file", err.Error())
+	}
+}
