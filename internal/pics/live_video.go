@@ -73,7 +73,7 @@ func readMediaIdentities(paths []string, et *exiftool.Exiftool) map[string]media
 		}
 
 		if cid, err := fi.GetString(exifContentIdentifier); err == nil {
-			id.contentID = strings.TrimSpace(cid)
+			id.contentID = strings.ToUpper(strings.TrimSpace(cid))
 		}
 		if orig, err := fi.GetString(ExifOriginalFileName); err == nil {
 			orig = strings.TrimSpace(orig)
@@ -122,10 +122,10 @@ func pairLiveVideosFromIdentities(heicPaths, movPaths []string, identities map[s
 	usedHEIC := make(map[string]bool, len(sortedHEICs))
 	usedMOV := make(map[string]bool, len(sortedMOVs))
 
-	// Tier 1: Match by ContentIdentifier UUID
+	// Tier 1: Match by ContentIdentifier UUID (case-insensitive)
 	heicByContentID := make(map[string][]string)
 	for _, h := range sortedHEICs {
-		if cid := identities[h].contentID; cid != "" {
+		if cid := strings.ToUpper(identities[h].contentID); cid != "" {
 			heicByContentID[cid] = append(heicByContentID[cid], h)
 		}
 	}
@@ -134,7 +134,7 @@ func pairLiveVideosFromIdentities(heicPaths, movPaths []string, identities map[s
 		if movID.contentID == "" {
 			continue
 		}
-		if h, ok := selectBestHEICCandidate(heicByContentID[movID.contentID], usedHEIC, identities, movID); ok {
+		if h, ok := selectBestHEICCandidate(heicByContentID[strings.ToUpper(movID.contentID)], usedHEIC, identities, movID); ok {
 			pairs[h] = m
 			usedHEIC[h] = true
 			usedMOV[m] = true
@@ -204,13 +204,13 @@ func pairLiveVideosFromIdentities(heicPaths, movPaths []string, identities map[s
 		if movID.isTemp {
 			continue
 		}
-		if h, ok := firstUnused(exactHEIC[movID.currentStem], usedHEIC); ok {
+		if h, ok := firstCompatibleUnused(exactHEIC[movID.currentStem], usedHEIC, identities, movID); ok {
 			pairs[h] = m
 			usedHEIC[h] = true
 			usedMOV[m] = true
 			continue
 		}
-		if h, ok := firstUnused(lowerHEIC[strings.ToLower(movID.currentStem)], usedHEIC); ok {
+		if h, ok := firstCompatibleUnused(lowerHEIC[strings.ToLower(movID.currentStem)], usedHEIC, identities, movID); ok {
 			pairs[h] = m
 			usedHEIC[h] = true
 			usedMOV[m] = true
@@ -220,11 +220,18 @@ func pairLiveVideosFromIdentities(heicPaths, movPaths []string, identities map[s
 	return pairs
 }
 
+// hasConflictingContentID reports whether both media identities carry non-empty,
+// differing ContentIdentifier UUIDs (compared case-insensitively), meaning they
+// cannot belong to the same Live Photo.
+func hasConflictingContentID(a, b mediaIdentity) bool {
+	return a.contentID != "" && b.contentID != "" && !strings.EqualFold(a.contentID, b.contentID)
+}
+
 func selectBestHEICCandidate(candidates []string, usedHEIC map[string]bool, identities map[string]mediaIdentity, movID mediaIdentity) (string, bool) {
 	// Prefer exact current-stem match when neither file is a temporary rename file
 	if !movID.isTemp {
 		for _, h := range candidates {
-			if usedHEIC[h] {
+			if usedHEIC[h] || hasConflictingContentID(identities[h], movID) {
 				continue
 			}
 			hid := identities[h]
@@ -237,7 +244,7 @@ func selectBestHEICCandidate(candidates []string, usedHEIC map[string]bool, iden
 	// Next prefer exact-case original stem match
 	if movID.originalStem != "" {
 		for _, h := range candidates {
-			if usedHEIC[h] {
+			if usedHEIC[h] || hasConflictingContentID(identities[h], movID) {
 				continue
 			}
 			if identities[h].originalStem == movID.originalStem {
@@ -246,14 +253,15 @@ func selectBestHEICCandidate(candidates []string, usedHEIC map[string]bool, iden
 		}
 	}
 
-	return firstUnused(candidates, usedHEIC)
+	return firstCompatibleUnused(candidates, usedHEIC, identities, movID)
 }
 
-func firstUnused(candidates []string, used map[string]bool) (string, bool) {
+func firstCompatibleUnused(candidates []string, used map[string]bool, identities map[string]mediaIdentity, movID mediaIdentity) (string, bool) {
 	for _, c := range candidates {
-		if !used[c] {
-			return c, true
+		if used[c] || hasConflictingContentID(identities[c], movID) {
+			continue
 		}
+		return c, true
 	}
 	return "", false
 }
