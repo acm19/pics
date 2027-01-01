@@ -141,7 +141,9 @@ func (p *mediaParser) copyAndCompressFiles(sourceDir, tmpTarget string, opts Par
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		p.discoverFiles(sourceDir, tmpTarget, jobs)
+		if walkErr := p.discoverFiles(sourceDir, tmpTarget, jobs); walkErr != nil {
+			recordErr(walkErr)
+		}
 	}()
 
 	wg.Wait()
@@ -241,7 +243,7 @@ func (p *mediaParser) processFileWorker(jobs <-chan fileToProcess, recordErr fun
 }
 
 // discoverFiles walks directories recursively and sends files to the jobs channel
-func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fileToProcess) {
+func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fileToProcess) error {
 	defer close(jobs)
 	logger.Info("Discovering files to process", "source", sourceDir)
 
@@ -250,7 +252,7 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 	dirIDs := make(map[string]int)
 	nextDirID := 0
 
-	filepath.Walk(cleanSourceDir, func(path string, info os.FileInfo, err error) error {
+	walkErr := filepath.Walk(cleanSourceDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			logger.Debug("Error accessing path", "path", path, "error", err)
 			return err
@@ -309,6 +311,10 @@ func (p *mediaParser) discoverFiles(sourceDir, tmpTarget string, jobs chan<- fil
 		}
 		return nil
 	})
+	if walkErr != nil {
+		return fmt.Errorf("failed to walk source directory %s: %w", sourceDir, walkErr)
+	}
+	return nil
 }
 
 // hasSiblingHEIC returns true if filePath is a MOV file with a valid HEIC file of the same stem

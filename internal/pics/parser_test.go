@@ -1064,3 +1064,34 @@ func TestMediaParser_Parse_CollidingSubdirNamesPreserved(t *testing.T) {
 		}
 	}
 }
+
+type stubFileStats struct {
+	fileCount        int
+	unsupportedFiles []string
+}
+
+func (s *stubFileStats) ValidateDirectories(_, _ string) error { return nil }
+func (s *stubFileStats) GetFileCount(_ string) (int, error)    { return s.fileCount, nil }
+func (s *stubFileStats) GetUnsupportedFiles(_ string) ([]string, error) {
+	return s.unsupportedFiles, nil
+}
+
+func TestMediaParser_CopyAndCompressFiles_PropagatesDiscoverWalkError(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingSource := filepath.Join(tmpDir, "does-not-exist")
+	targetDir := createSubdir(t, tmpDir, "target")
+
+	p := &mediaParser{
+		compressor: NewImageCompressorWithPath(""),
+		extensions: NewExtensions(),
+		stats:      &stubFileStats{fileCount: 0},
+	}
+
+	err := p.copyAndCompressFiles(missingSource, targetDir, ParseOptions{MaxConcurrency: 2})
+	if err == nil {
+		t.Fatal("Expected walk error from discoverFiles to be propagated, got nil")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Expected error wrapping os.ErrNotExist, got: %v", err)
+	}
+}
