@@ -989,3 +989,197 @@ func TestApp_AdditionalErrorAndFallbackBranches(t *testing.T) {
 		app.emitProgress(eventProgress, "parse", pics.ProgressEvent{})
 	})
 }
+
+func TestApp_ThawValidationAndExecution(t *testing.T) {
+	app := newTestAppWithInvalidExiftool(t)
+
+	invalidCases := []struct {
+		name    string
+		opts    ThawOptions
+		wantErr string
+	}{
+		{
+			name:    "blank bucket",
+			opts:    ThawOptions{Bucket: " "},
+			wantErr: "S3 bucket name is required",
+		},
+		{
+			name:    "invalid tier",
+			opts:    ThawOptions{Bucket: "my-bucket", Tier: "Instant"},
+			wantErr: "invalid retrieval tier",
+		},
+		{
+			name:    "negative restore days",
+			opts:    ThawOptions{Bucket: "my-bucket", RestoreDays: -3},
+			wantErr: "restore days must be between 1 and 365",
+		},
+		{
+			name:    "restore days above maximum",
+			opts:    ThawOptions{Bucket: "my-bucket", RestoreDays: 366},
+			wantErr: "restore days must be between 1 and 365",
+		},
+		{
+			name:    "invalid FROM filter format",
+			opts:    ThawOptions{Bucket: "my-bucket", FromFilter: "13/2025"},
+			wantErr: "invalid FROM filter",
+		},
+		{
+			name:    "invalid TO filter format",
+			opts:    ThawOptions{Bucket: "my-bucket", ToFilter: "bad"},
+			wantErr: "invalid TO filter",
+		},
+		{
+			name:    "concurrency too high",
+			opts:    ThawOptions{Bucket: "my-bucket", MaxConcurrency: 501},
+			wantErr: "max concurrency must be between 1 and 500",
+		},
+		{
+			name:    "negative concurrency",
+			opts:    ThawOptions{Bucket: "my-bucket", MaxConcurrency: -1},
+			wantErr: "max concurrency must be between 1 and 500",
+		},
+		{
+			name:    "FROM after TO",
+			opts:    ThawOptions{Bucket: "my-bucket", FromFilter: "08/2025", ToFilter: "03/2025"},
+			wantErr: "invalid date range",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := app.Thaw(tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	var gotBucket string
+	var gotOpts pics.ThawOptions
+	var events []emittedEvent
+	var mu sync.Mutex
+
+	app.emitEvent = func(name string, data any) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, emittedEvent{name: name, data: data.(map[string]any)})
+	}
+	app.newBackup = func(ctx context.Context) (pics.Backup, error) {
+		return &fakeBackup{
+			thawFn: func(ctx context.Context, bucket string, opts pics.ThawOptions, progressChan chan<- pics.ProgressEvent) error {
+				gotBucket = bucket
+				gotOpts = opts
+				progressChan <- pics.ProgressEvent{
+					Stage:   "thawing",
+					Current: 1,
+					Total:   2,
+					Message: "Checking thaw status 1 of 2",
+					File:    "2024 06 June 15.tar.gz",
+				}
+				return nil
+			},
+		}, nil
+	}
+
+	err := app.Thaw(ThawOptions{
+		Bucket:         "  glacier-bucket  ",
+		FromFilter:     "01/2024",
+		ToFilter:       "12/2024",
+		Tier:           "standard",
+		RestoreDays:    14,
+		MaxConcurrency: 8,
+	})
+	if err != nil {
+		t.Fatalf("Expected Thaw to succeed, got: %v", err)
+	}
+	if gotBucket != "glacier-bucket" {
+		t.Errorf("Expected trimmed bucket %q, got %q", "glacier-bucket", gotBucket)
+	}
+	if gotOpts.Tier != pics.ThawTierStandard {
+		t.Errorf("Expected tier %q, got %q", pics.ThawTierStandard, gotOpts.Tier)
+	}
+	if gotOpts.RestoreDays != 14 {
+		t.Errorf("Expected restore days 14, got %d", gotOpts.RestoreDays)
+	}
+	if gotOpts.MaxConcurrency != 8 {
+		t.Errorf("Expected max concurrency 8, got %d", gotOpts.MaxConcurrency)
+	}
+	if gotOpts.Filter.FromYear != 2024 || gotOpts.Filter.FromMonth != 1 || gotOpts.Filter.ToYear != 2024 || gotOpts.Filter.ToMonth != 12 {
+		t.Errorf("Unexpected filter: %+v", gotOpts.Filter)
+	}
+
+	mu.Lock()
+	if len(events) != 1 || events[0].name != eventProgress || events[0].data["operation"] != "thaw" {
+		t.Errorf("Expected 1 %q event with operation 'thaw', got %+v", eventProgress, events)
+	}
+	mu.Unlock()
+
+	// Defaults when optional values are omitted
+	if err := app.Thaw(ThawOptions{Bucket: "glacier-bucket"}); err != nil {
+		t.Fatalf("Expected Thaw with defaults to succeed, got: %v", err)
+	}
+	if gotOpts.Tier != pics.ThawTierBulk {
+		t.Errorf("Expected default tier Bulk, got %q", gotOpts.Tier)
+	}
+	if gotOpts.RestoreDays != pics.DefaultThawOptions().RestoreDays {
+		t.Errorf("Expected default restore days %d, got %d", pics.DefaultThawOptions().RestoreDays, gotOpts.RestoreDays)
+	}
+	if gotOpts.MaxConcurrency != pics.DefaultThawOptions().MaxConcurrency {
+		t.Errorf("Expected default concurrency %d, got %d", pics.DefaultThawOptions().MaxConcurrency, gotOpts.MaxConcurrency)
+	}
+
+	// Propagate ThawDirectories error
+	app.newBackup = func(ctx context.Context) (pics.Backup, error) {
+		return &fakeBackup{
+			thawFn: func(ctx context.Context, bucket string, opts pics.ThawOptions, progressChan chan<- pics.ProgressEvent) error {
+				return errors.New("glacier access denied")
+			},
+		}, nil
+	}
+	if err := app.Thaw(ThawOptions{Bucket: "glacier-bucket"}); err == nil || !strings.Contains(err.Error(), "glacier access denied") {
+		t.Fatalf("Expected thawFn error propagation, got: %v", err)
+	}
+
+	// Propagate createBackup error
+	app.newBackup = func(ctx context.Context) (pics.Backup, error) {
+		return nil, errors.New("aws config unavailable")
+	}
+	if err := app.Thaw(ThawOptions{Bucket: "glacier-bucket"}); err == nil || !strings.Contains(err.Error(), "aws config unavailable") {
+		t.Fatalf("Expected createBackup error propagation, got: %v", err)
+	}
+}
+
+func TestNormaliseThawTier(t *testing.T) {
+	cases := []struct {
+		input   string
+		want    pics.ThawTier
+		wantErr bool
+	}{
+		{input: "", want: pics.ThawTierBulk},
+		{input: " bulk ", want: pics.ThawTierBulk},
+		{input: "Standard", want: pics.ThawTierStandard},
+		{input: "Expedited", want: pics.ThawTierExpedited},
+		{input: "Instant", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		got, err := normaliseThawTier(tc.input)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("normaliseThawTier(%q): expected error, got %q", tc.input, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("normaliseThawTier(%q) = (%q, %v), want (%q, nil)", tc.input, got, err, tc.want)
+		}
+	}
+}
+
+func TestApp_ThawRejectsDuringShutdown(t *testing.T) {
+	app := newTestAppWithInvalidExiftool(t)
+	_ = app.ServiceShutdown()
+	if err := app.Thaw(ThawOptions{Bucket: "my-bucket"}); err == nil {
+		t.Fatal("Expected Thaw to fail after shutdown")
+	}
+}

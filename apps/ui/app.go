@@ -21,6 +21,8 @@ const (
 	maxJPEGQuality            = 100
 	minMaxConcurrency         = 1
 	maxMaxConcurrency         = 500
+	minRestoreDays            = 1
+	maxRestoreDays            = 365
 	defaultBackupConcurrency  = 10
 	defaultRestoreConcurrency = 10
 
@@ -346,6 +348,89 @@ func (a *App) Backup(opts BackupOptions) error {
 	return nil
 }
 
+// ThawOptions holds options for the Glacier Thaw operation.
+type ThawOptions struct {
+	Bucket         string `json:"bucket"`
+	FromFilter     string `json:"fromFilter"`
+	ToFilter       string `json:"toFilter"`
+	Tier           string `json:"tier"`
+	RestoreDays    int    `json:"restoreDays"`
+	MaxConcurrency int    `json:"maxConcurrency"`
+}
+
+// Thaw initiates Glacier / Deep Archive restore requests for archived objects in S3.
+func (a *App) Thaw(opts ThawOptions) error {
+	bucket := strings.TrimSpace(opts.Bucket)
+	if bucket == "" {
+		return fmt.Errorf("S3 bucket name is required")
+	}
+
+	filter, err := parseRestoreFilter(opts.FromFilter, opts.ToFilter)
+	if err != nil {
+		return err
+	}
+
+	tier, err := normaliseThawTier(opts.Tier)
+	if err != nil {
+		return err
+	}
+
+	defaults := pics.DefaultThawOptions()
+	restoreDays := opts.RestoreDays
+	if restoreDays == 0 {
+		restoreDays = defaults.RestoreDays
+	}
+	if restoreDays < minRestoreDays || restoreDays > maxRestoreDays {
+		return fmt.Errorf("restore days must be between %d and %d, got %d", minRestoreDays, maxRestoreDays, restoreDays)
+	}
+
+	maxConcurrency := opts.MaxConcurrency
+	if maxConcurrency == 0 {
+		maxConcurrency = defaults.MaxConcurrency
+	}
+	if maxConcurrency < minMaxConcurrency || maxConcurrency > maxMaxConcurrency {
+		return fmt.Errorf("max concurrency must be between %d and %d, got %d", minMaxConcurrency, maxMaxConcurrency, maxConcurrency)
+	}
+
+	opCtx, finishOp, err := a.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer finishOp()
+
+	logger.Info("Starting thaw operation",
+		"bucket", bucket,
+		"from", strings.TrimSpace(opts.FromFilter),
+		"to", strings.TrimSpace(opts.ToFilter),
+		"tier", tier,
+		"restore_days", restoreDays,
+		"concurrency", maxConcurrency)
+
+	backup, err := a.createBackup(opCtx)
+	if err != nil {
+		logger.Error("Failed to create S3 backup client", "error", err)
+		return err
+	}
+
+	thawOpts := pics.ThawOptions{
+		Filter:         filter,
+		Tier:           tier,
+		RestoreDays:    restoreDays,
+		MaxConcurrency: maxConcurrency,
+	}
+
+	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "thaw")
+	defer stopProgress()
+
+	if err := backup.ThawDirectories(opCtx, bucket, thawOpts, progressChan); err != nil {
+		logger.Error("Thaw operation failed", "error", err)
+		return err
+	}
+
+	logger.Info("Thaw operation completed successfully")
+	return nil
+}
+
 // RestoreOptions holds options for the Restore operation.
 type RestoreOptions struct {
 	Bucket     string `json:"bucket"`
@@ -555,6 +640,20 @@ func parseRestoreFilter(fromRaw, toRaw string) (pics.RestoreFilter, error) {
 	}
 
 	return filter, nil
+}
+
+// normaliseThawTier validates and normalises a Glacier retrieval tier string.
+func normaliseThawTier(raw string) (pics.ThawTier, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", strings.ToLower(string(pics.ThawTierBulk)):
+		return pics.ThawTierBulk, nil
+	case strings.ToLower(string(pics.ThawTierStandard)):
+		return pics.ThawTierStandard, nil
+	case strings.ToLower(string(pics.ThawTierExpedited)):
+		return pics.ThawTierExpedited, nil
+	default:
+		return "", fmt.Errorf("invalid retrieval tier %q (expected %s, %s, or %s)", raw, pics.ThawTierBulk, pics.ThawTierStandard, pics.ThawTierExpedited)
+	}
 }
 
 // computeRenamedDirPath mirrors pics.DirectoryRenamer's target path calculation.
