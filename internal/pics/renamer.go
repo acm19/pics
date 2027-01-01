@@ -317,6 +317,12 @@ func (r *fileRenamer) renameFilesWithPatternInDir(sourceDir, targetDir, baseName
 		tempPath := filepath.Join(targetDir, tempName)
 
 		if err := os.Rename(planned.OldPath, tempPath); err != nil {
+			// Best-effort rollback of earlier Phase 1 moves so files are not stranded as temp files
+			for j := i - 1; j >= 0; j-- {
+				if rbErr := os.Rename(tempPaths[j], plan[j].OldPath); rbErr != nil {
+					logger.Warn("Failed to roll back temporary file", "temp", tempPaths[j], "original", plan[j].OldPath, "error", rbErr)
+				}
+			}
 			return nil, fmt.Errorf("failed to rename %s to temp: %w", planned.OldPath, err)
 		}
 		tempPaths[i] = tempPath
