@@ -17,6 +17,12 @@ const (
 	tmpRenamePrefix = ".tmp_rename_"
 )
 
+// isHiddenFile reports whether name is a hidden dot file (such as macOS AppleDouble
+// "._*" metadata files), excluding temporary files created during two-phase renames.
+func isHiddenFile(name string) bool {
+	return strings.HasPrefix(name, ".") && !strings.HasPrefix(name, tmpRenamePrefix)
+}
+
 // fileFilter is a function that determines if a file should be renamed
 type fileFilter func(filePath string) bool
 
@@ -199,7 +205,7 @@ func (r *fileRenamer) planRenames(sourceDir, targetDir, baseName string, filter 
 	// Collect files matching the filter with their dates
 	var filesWithDates []fileWithDate
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || isHiddenFile(entry.Name()) {
 			continue
 		}
 		filePath := filepath.Join(sourceDir, entry.Name())
