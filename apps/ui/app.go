@@ -26,7 +26,10 @@ const (
 	defaultBackupConcurrency  = 10
 	defaultRestoreConcurrency = 10
 
-	eventProgress = "progress"
+	eventParseProgress   = "parse:progress"
+	eventBackupProgress  = "backup:progress"
+	eventThawProgress    = "thaw:progress"
+	eventRestoreProgress = "restore:progress"
 )
 
 var (
@@ -282,7 +285,7 @@ func (a *App) Parse(opts ParseOptions) error {
 	// Create media parser with custom binary paths, organiser, and EXIF writer
 	parser := pics.NewMediaParser(a.jpegoptimPath, organiser, exifWriter)
 
-	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "parse")
+	progressChan, stopProgress := a.startProgressForwarder(eventParseProgress, "parse")
 	defer stopProgress()
 
 	// Create parse options with per-operation progress channel
@@ -336,7 +339,7 @@ func (a *App) Backup(opts BackupOptions) error {
 		return err
 	}
 
-	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "backup")
+	progressChan, stopProgress := a.startProgressForwarder(eventBackupProgress, "backup")
 	defer stopProgress()
 
 	if err := backup.BackupDirectories(opCtx, sourceDir, bucket, defaultBackupConcurrency, progressChan); err != nil {
@@ -419,7 +422,7 @@ func (a *App) Thaw(opts ThawOptions) error {
 		MaxConcurrency: maxConcurrency,
 	}
 
-	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "thaw")
+	progressChan, stopProgress := a.startProgressForwarder(eventThawProgress, "thaw")
 	defer stopProgress()
 
 	if err := backup.ThawDirectories(opCtx, bucket, thawOpts, progressChan); err != nil {
@@ -474,7 +477,7 @@ func (a *App) Restore(opts RestoreOptions) error {
 		return err
 	}
 
-	progressChan, stopProgress := a.startProgressForwarder(eventProgress, "restore")
+	progressChan, stopProgress := a.startProgressForwarder(eventRestoreProgress, "restore")
 	defer stopProgress()
 
 	if err := backup.RestoreDirectories(opCtx, bucket, targetDir, filter, defaultRestoreConcurrency, progressChan); err != nil {

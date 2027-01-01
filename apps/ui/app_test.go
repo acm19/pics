@@ -146,7 +146,7 @@ func TestApp_NewWailsAppSelectDirectoryAndVersion(t *testing.T) {
 	}
 
 	// Emitting before Wails app is attached should be a safe no-op.
-	picsApp.emitProgress(eventProgress, "parse", pics.ProgressEvent{Stage: "idle"})
+	picsApp.emitProgress(eventParseProgress, "parse", pics.ProgressEvent{Stage: "idle"})
 
 	wailsApp := newWailsApp(picsApp)
 	if wailsApp == nil {
@@ -155,7 +155,7 @@ func TestApp_NewWailsAppSelectDirectoryAndVersion(t *testing.T) {
 	if picsApp.app != wailsApp {
 		t.Fatal("Expected newWailsApp to attach Wails application instance")
 	}
-	picsApp.emitProgress(eventProgress, "parse", pics.ProgressEvent{Stage: "ready"})
+	picsApp.emitProgress(eventParseProgress, "parse", pics.ProgressEvent{Stage: "ready"})
 
 	// setApplication(nil) must not panic, and directly constructed App structs with nil hooks must use safe fallbacks.
 	directApp := &App{}
@@ -370,7 +370,7 @@ func TestApp_ConcurrentOperationRejectedAndShutdownSafe(t *testing.T) {
 	}
 
 	// Emitting after shutdown must also be suppressed.
-	app.emitProgress(eventProgress, "backup", pics.ProgressEvent{Stage: "trailing"})
+	app.emitProgress(eventBackupProgress, "backup", pics.ProgressEvent{Stage: "trailing"})
 
 	emitMu.Lock()
 	gotPre := preShutdownEvents
@@ -441,8 +441,8 @@ func TestApp_ParseEndToEndEmitsProgress(t *testing.T) {
 		t.Fatal("Expected at least one progress event")
 	}
 	for _, ev := range gotEvents {
-		if ev.name != eventProgress || ev.data["operation"] != "parse" {
-			t.Errorf("Expected event %q with operation 'parse', got %+v", eventProgress, ev)
+		if ev.name != eventParseProgress || ev.data["operation"] != "parse" {
+			t.Errorf("Expected event %q with operation 'parse', got %+v", eventParseProgress, ev)
 		}
 	}
 }
@@ -514,14 +514,14 @@ func TestApp_LifecycleErrorsAndGuards(t *testing.T) {
 	wailsApp := newWailsApp(app)
 	app.emitEvent = nil
 	app.setApplication(wailsApp)
-	app.emitProgress(eventProgress, "parse", pics.ProgressEvent{Stage: "organising", Current: 1, Total: 1})
+	app.emitProgress(eventParseProgress, "parse", pics.ProgressEvent{Stage: "organising", Current: 1, Total: 1})
 	if err := app.ServiceShutdown(); err != nil {
 		t.Fatalf("ServiceShutdown returned unexpected error: %v", err)
 	}
 	if err := app.ServiceShutdown(); err != nil {
 		t.Fatalf("Second ServiceShutdown returned unexpected error: %v", err)
 	}
-	app.emitProgress(eventProgress, "parse", pics.ProgressEvent{Stage: "after-shutdown"})
+	app.emitProgress(eventParseProgress, "parse", pics.ProgressEvent{Stage: "after-shutdown"})
 }
 
 type fakeRenamer struct {
@@ -706,8 +706,8 @@ func TestApp_BackupValidationAndTrimming(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("Expected 1 flushed progress event before return, got %d", len(events))
 	}
-	if events[0].name != eventProgress {
-		t.Errorf("Expected event name %q, got %q", eventProgress, events[0].name)
+	if events[0].name != eventBackupProgress {
+		t.Errorf("Expected event name %q, got %q", eventBackupProgress, events[0].name)
 	}
 	if events[0].data["operation"] != "backup" {
 		t.Errorf("Expected operation %q, got %v", "backup", events[0].data["operation"])
@@ -804,7 +804,7 @@ func TestApp_RestoreValidationAndDateRange(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("Expected 1 flushed restore progress event, got %d", len(events))
 	}
-	if events[0].name != eventProgress || events[0].data["operation"] != "restore" {
+	if events[0].name != eventRestoreProgress || events[0].data["operation"] != "restore" {
 		t.Errorf("Unexpected restore progress event: %+v", events[0])
 	}
 }
@@ -981,12 +981,12 @@ func TestApp_AdditionalErrorAndFallbackBranches(t *testing.T) {
 	t.Run("defaultEmitEvent skips emission during shutdown or nil ctx", func(t *testing.T) {
 		app := newTestAppWithInvalidExiftool(t)
 		app.emitEvent = nil
-		app.emitProgress(eventProgress, "parse", pics.ProgressEvent{})
+		app.emitProgress(eventParseProgress, "parse", pics.ProgressEvent{})
 		app.setApplication(newWailsApp(app))
 		app.opMu.Lock()
 		app.shuttingDown = true
 		app.opMu.Unlock()
-		app.emitProgress(eventProgress, "parse", pics.ProgressEvent{})
+		app.emitProgress(eventParseProgress, "parse", pics.ProgressEvent{})
 	})
 }
 
@@ -1109,8 +1109,8 @@ func TestApp_ThawValidationAndExecution(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(events) != 1 || events[0].name != eventProgress || events[0].data["operation"] != "thaw" {
-		t.Errorf("Expected 1 %q event with operation 'thaw', got %+v", eventProgress, events)
+	if len(events) != 1 || events[0].name != eventThawProgress || events[0].data["operation"] != "thaw" {
+		t.Errorf("Expected 1 %q event with operation 'thaw', got %+v", eventThawProgress, events)
 	}
 	mu.Unlock()
 

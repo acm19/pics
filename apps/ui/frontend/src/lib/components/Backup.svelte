@@ -15,7 +15,7 @@
   onMount(() => {
     unsubscribeProgress = subscribeProgress(Events, (data) => {
       progress = data;
-    });
+    }, 'backup:progress');
   });
 
   onDestroy(() => {
