@@ -2,9 +2,14 @@ package pics
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/barasher/go-exiftool"
 )
 
 // createValidJPEG creates a minimal valid JPEG file for testing
@@ -358,5 +363,151 @@ func TestExifWriter_NilExiftoolReturnsError(t *testing.T) {
 	}
 	if _, err := writer.WriteVideoOriginalFileNameIfMissing(movFile, "live.mov"); err == nil {
 		t.Error("Expected error when exiftool is nil for video")
+	}
+}
+
+func TestExifWriter_WhitespaceOnlyOriginalFileNameIsWritten(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := createValidJPEG(t, tmpDir, "blank_tag.jpg")
+
+	cmd := exec.Command("exiftool", "-m", "-"+ExifOriginalFileName+"=   ", "-overwrite_original", "--", testFile)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Failed to seed whitespace OriginalFileName: %v (%s)", err, string(output))
+	}
+
+	writer := NewExifWriter(createTestExiftool(t))
+	written, err := writer.WriteOriginalFileNameIfMissing(testFile, "blank_tag.jpg")
+	if err != nil {
+		t.Fatalf("Expected no error when existing OriginalFileName is whitespace, got: %v", err)
+	}
+	if !written {
+		t.Error("Expected OriginalFileName to be written when existing tag is whitespace-only")
+	}
+
+	et := createTestExiftool(t)
+	infos := et.ExtractMetadata(testFile)
+	if len(infos) == 0 || infos[0].Err != nil {
+		t.Fatalf("Failed to inspect metadata for %s", testFile)
+	}
+	got, err := infos[0].GetString(ExifOriginalFileName)
+	if err != nil {
+		t.Fatalf("Failed to read %s: %v", ExifOriginalFileName, err)
+	}
+	if got != "blank_tag.jpg" {
+		t.Errorf("Expected %s to be %q, got %q", ExifOriginalFileName, "blank_tag.jpg", got)
+	}
+}
+
+func TestExifWriter_ReadErrorDoesNotOverwriteExisting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell wrapper")
+	}
+	tmpDir := t.TempDir()
+	originalName := "original_keep.jpg"
+	testFile := createValidJPEG(t, tmpDir, originalName)
+
+	healthyWriter := NewExifWriter(createTestExiftool(t))
+	if _, err := healthyWriter.WriteOriginalFileNameIfMissing(testFile, originalName); err != nil {
+		t.Fatalf("Initial write failed: %v", err)
+	}
+
+	// Put a sentinel exiftool on PATH that must NOT be called when metadata inspection fails
+	binDir := filepath.Join(tmpDir, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("Failed to create binDir: %v", err)
+	}
+	sentinelFile := filepath.Join(tmpDir, "writer-was-called")
+	wrapperPath := filepath.Join(binDir, "exiftool")
+	script := "#!/bin/sh\ntouch '" + sentinelFile + "'\nexit 0\n"
+	if err := os.WriteFile(wrapperPath, []byte(script), 0755); err != nil {
+		t.Fatalf("Failed to write sentinel script: %v", err)
+	}
+
+	closedET, err := exiftool.NewExiftool()
+	if err != nil {
+		t.Fatalf("Failed to create exiftool: %v", err)
+	}
+	if err := closedET.Close(); err != nil {
+		t.Fatalf("Failed to close exiftool: %v", err)
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writer := NewExifWriter(closedET)
+	written, err := writer.WriteOriginalFileNameIfMissing(testFile, "should_not_overwrite.jpg")
+	if err == nil {
+		t.Fatal("Expected error when metadata inspection fails on closed exiftool")
+	}
+	if written {
+		t.Error("Expected written to be false when metadata inspection fails")
+	}
+	if _, statErr := os.Stat(sentinelFile); statErr == nil {
+		t.Error("Expected exiftool write command not to be invoked after metadata read failure")
+	}
+
+	// Confirm the original filename metadata is still intact using real exiftool
+	realPath := strings.TrimPrefix(os.Getenv("PATH"), binDir+string(os.PathListSeparator))
+	t.Setenv("PATH", realPath)
+	et := createTestExiftool(t)
+	infos := et.ExtractMetadata(testFile)
+	if len(infos) == 0 || infos[0].Err != nil {
+		t.Fatalf("Failed to extract metadata from %s", testFile)
+	}
+	got, err := infos[0].GetString(ExifOriginalFileName)
+	if err != nil {
+		t.Fatalf("Failed to read %s: %v", ExifOriginalFileName, err)
+	}
+	if got != originalName {
+		t.Errorf("Expected preserved %s to be %q, got %q", ExifOriginalFileName, originalName, got)
+	}
+}
+
+func TestExifWriter_WriteVideoOriginalFileNameIfMissing_ReadErrorReturnsError(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingVideo := filepath.Join(tmpDir, "missing.mov")
+
+	writer := NewExifWriter(createTestExiftool(t))
+	written, err := writer.WriteVideoOriginalFileNameIfMissing(missingVideo, "missing.mov")
+	if err == nil {
+		t.Fatal("Expected error for nonexistent video file")
+	}
+	if written {
+		t.Error("Expected written to be false on read error")
+	}
+}
+
+func TestExifWriter_ReadOriginalFileName_EmptyMetadataSliceReturnsError(t *testing.T) {
+	if _, err := readOriginalFileName(nil, "photo.jpg"); err == nil {
+		t.Fatal("Expected error when ExtractMetadata returns empty slice")
+	}
+	if _, err := readOriginalFileName([]exiftool.FileMetadata{}, "photo.jpg"); err == nil {
+		t.Fatal("Expected error when ExtractMetadata returns zero-length slice")
+	}
+}
+
+func TestExifWriter_ReadOriginalFileName_NonStringFieldFailsClosed(t *testing.T) {
+	fileInfos := []exiftool.FileMetadata{
+		{
+			Fields: map[string]interface{}{
+				ExifOriginalFileName: []interface{}{"IMG_0001.JPG"},
+			},
+		},
+	}
+	if _, err := readOriginalFileName(fileInfos, "photo.jpg"); err == nil {
+		t.Fatal("Expected error when OriginalFileName exists as a non-string field")
+	}
+
+	whitespaceInfos := []exiftool.FileMetadata{
+		{
+			Fields: map[string]interface{}{
+				ExifOriginalFileName: "   ",
+			},
+		},
+	}
+	got, err := readOriginalFileName(whitespaceInfos, "photo.jpg")
+	if err != nil {
+		t.Fatalf("Expected no error for whitespace OriginalFileName, got: %v", err)
+	}
+	if got != "" {
+		t.Errorf("Expected empty string after trimming whitespace, got %q", got)
 	}
 }
