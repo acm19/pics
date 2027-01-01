@@ -1,5 +1,6 @@
 <script>
   import { Rename, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
+  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
 
   let directory = '';
   let newName = '';
@@ -8,6 +9,7 @@
   let success = false;
 
   async function selectDir() {
+    if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
       if (dir) directory = dir;
@@ -17,11 +19,14 @@
   }
 
   async function startRename() {
+    if (isDisabled) return;
+
     if (!directory || !newName) {
       error = 'Please select directory and enter a new name';
       return;
     }
 
+    if (!activeOperation.tryStart('rename')) return;
     isProcessing = true;
     error = '';
     success = false;
@@ -33,8 +38,11 @@
       error = err.toString();
     } finally {
       isProcessing = false;
+      activeOperation.finish('rename');
     }
   }
+  $: anotherOperationActive = isOtherOperationActive($activeOperation, 'rename');
+  $: isDisabled = isProcessing || anotherOperationActive;
 </script>
 
 <div class="rename">
@@ -49,19 +57,19 @@
       <label for="directory">Date-Based Directory</label>
       <div class="dir-input">
         <input type="text" id="directory" bind:value={directory} readonly placeholder="Select date-based directory..." />
-        <button on:click={selectDir} disabled={isProcessing}>Browse</button>
+        <button on:click={selectDir} disabled={isDisabled}>Browse</button>
       </div>
       <p class="hint">Example: 2024 01 January 15 vacation</p>
     </div>
 
     <div class="form-group">
       <label for="newName">New Name</label>
-      <input type="text" id="newName" bind:value={newName} placeholder="beach-trip" disabled={isProcessing} />
+      <input type="text" id="newName" bind:value={newName} placeholder="beach-trip" disabled={isDisabled} />
       <p class="hint">Will rename to: 2024 01 January 15 beach-trip</p>
     </div>
 
-    <button class="btn-primary" on:click={startRename} disabled={isProcessing || !directory || !newName}>
-      {isProcessing ? 'Renaming...' : 'Rename Directory'}
+    <button class="btn-primary" on:click={startRename} disabled={isDisabled || !directory || !newName}>
+      {isProcessing ? 'Renaming...' : anotherOperationActive ? 'Another operation is in progress...' : 'Rename Directory'}
     </button>
   </div>
 

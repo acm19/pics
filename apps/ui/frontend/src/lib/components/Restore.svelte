@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { Events } from '@wailsio/runtime';
   import { Restore, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
+  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
   import { subscribeProgress } from '../progressEvents.js';
 
   let bucket = '';
@@ -14,6 +15,7 @@
   let progress = { stage: '', current: 0, total: 0, message: '', file: '' };
   let error = '';
   let success = false;
+
   let unsubscribeProgress;
 
   // Generate year options (current year - 10 to current year + 1)
@@ -44,7 +46,7 @@
 
   onMount(() => {
     unsubscribeProgress = subscribeProgress(Events, (data) => {
-      progress = data;
+      if (isProcessing) progress = data;
     }, 'restore:progress');
   });
 
@@ -53,6 +55,7 @@
   });
 
   async function selectTarget() {
+    if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
       if (dir) targetDir = dir;
@@ -62,11 +65,14 @@
   }
 
   async function startRestore() {
+    if (isDisabled) return;
+
     if (!bucket || !targetDir) {
       error = 'Please enter S3 bucket name and select target directory';
       return;
     }
 
+    if (!activeOperation.tryStart('restore')) return;
     isProcessing = true;
     error = '';
     success = false;
@@ -80,10 +86,13 @@
       error = err.toString();
     } finally {
       isProcessing = false;
+      activeOperation.finish('restore');
     }
   }
 
   $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
+  $: anotherOperationActive = isOtherOperationActive($activeOperation, 'restore');
+  $: isDisabled = isProcessing || anotherOperationActive;
 </script>
 
 <div class="restore">
@@ -94,28 +103,28 @@
 
   <div class="form">
     <div class="form-group">
-      <label for="bucket">S3 Bucket Name</label>
-      <input type="text" id="bucket" bind:value={bucket} placeholder="my-backup-bucket" disabled={isProcessing} />
+      <label for="restore-bucket">S3 Bucket Name</label>
+      <input type="text" id="restore-bucket" bind:value={bucket} placeholder="my-backup-bucket" disabled={isDisabled} />
     </div>
 
     <div class="form-group">
-      <label for="target">Target Directory</label>
+      <label for="restore-target">Target Directory</label>
       <div class="dir-input">
-        <input type="text" id="target" bind:value={targetDir} readonly placeholder="Select target directory..." />
-        <button on:click={selectTarget} disabled={isProcessing}>Browse</button>
+        <input type="text" id="restore-target" bind:value={targetDir} readonly placeholder="Select target directory..." />
+        <button on:click={selectTarget} disabled={isDisabled}>Browse</button>
       </div>
     </div>
 
     <div class="form-group">
       <label>From (optional)</label>
       <div class="date-filter">
-        <select bind:value={fromYear} disabled={isProcessing}>
+        <select bind:value={fromYear} disabled={isDisabled}>
           <option value="">Any year</option>
           {#each years as year}
             <option value={year}>{year}</option>
           {/each}
         </select>
-        <select bind:value={fromMonth} disabled={isProcessing || !fromYear}>
+        <select bind:value={fromMonth} disabled={isDisabled || !fromYear}>
           <option value="">All months</option>
           {#each months as month}
             <option value={month.value}>{month.label}</option>
@@ -128,13 +137,13 @@
     <div class="form-group">
       <label>To (optional)</label>
       <div class="date-filter">
-        <select bind:value={toYear} disabled={isProcessing}>
+        <select bind:value={toYear} disabled={isDisabled}>
           <option value="">Any year</option>
           {#each years as year}
             <option value={year}>{year}</option>
           {/each}
         </select>
-        <select bind:value={toMonth} disabled={isProcessing || !toYear}>
+        <select bind:value={toMonth} disabled={isDisabled || !toYear}>
           <option value="">All months</option>
           {#each months as month}
             <option value={month.value}>{month.label}</option>
@@ -144,8 +153,8 @@
       <small>Leave empty to restore until the end</small>
     </div>
 
-    <button class="btn-primary" on:click={startRestore} disabled={isProcessing || !bucket || !targetDir}>
-      {isProcessing ? 'Restoring...' : 'Start Restore'}
+    <button class="btn-primary" on:click={startRestore} disabled={isDisabled || !bucket || !targetDir}>
+      {isProcessing ? 'Restoring...' : anotherOperationActive ? 'Another operation is in progress...' : 'Start Restore'}
     </button>
   </div>
 

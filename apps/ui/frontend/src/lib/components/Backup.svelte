@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { Events } from '@wailsio/runtime';
   import { Backup, SelectDirectory } from '../../../bindings/github.com/acm19/pics/apps/ui/app.js';
+  import { activeOperation, isOtherOperationActive } from '../operationStore.js';
   import { subscribeProgress } from '../progressEvents.js';
 
   let sourceDir = '';
@@ -10,11 +11,12 @@
   let progress = { stage: '', current: 0, total: 0, message: '', file: '' };
   let error = '';
   let success = false;
+
   let unsubscribeProgress;
 
   onMount(() => {
     unsubscribeProgress = subscribeProgress(Events, (data) => {
-      progress = data;
+      if (isProcessing) progress = data;
     }, 'backup:progress');
   });
 
@@ -23,6 +25,7 @@
   });
 
   async function selectSource() {
+    if (isDisabled) return;
     try {
       const dir = await SelectDirectory();
       if (dir) sourceDir = dir;
@@ -32,11 +35,14 @@
   }
 
   async function startBackup() {
+    if (isDisabled) return;
+
     if (!sourceDir || !bucket) {
       error = 'Please select source directory and enter S3 bucket name';
       return;
     }
 
+    if (!activeOperation.tryStart('backup')) return;
     isProcessing = true;
     error = '';
     success = false;
@@ -50,10 +56,13 @@
       error = err.toString();
     } finally {
       isProcessing = false;
+      activeOperation.finish('backup');
     }
   }
 
   $: progressPercent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
+  $: anotherOperationActive = isOtherOperationActive($activeOperation, 'backup');
+  $: isDisabled = isProcessing || anotherOperationActive;
 </script>
 
 <div class="backup">
@@ -64,20 +73,20 @@
 
   <div class="form">
     <div class="form-group">
-      <label for="source">Source Directory</label>
+      <label for="backup-source">Source Directory</label>
       <div class="dir-input">
-        <input type="text" id="source" bind:value={sourceDir} readonly placeholder="Select source directory..." />
-        <button on:click={selectSource} disabled={isProcessing}>Browse</button>
+        <input type="text" id="backup-source" bind:value={sourceDir} readonly placeholder="Select source directory..." />
+        <button on:click={selectSource} disabled={isDisabled}>Browse</button>
       </div>
     </div>
 
     <div class="form-group">
-      <label for="bucket">S3 Bucket Name</label>
-      <input type="text" id="bucket" bind:value={bucket} placeholder="my-backup-bucket" disabled={isProcessing} />
+      <label for="backup-bucket">S3 Bucket Name</label>
+      <input type="text" id="backup-bucket" bind:value={bucket} placeholder="my-backup-bucket" disabled={isDisabled} />
     </div>
 
-    <button class="btn-primary" on:click={startBackup} disabled={isProcessing || !sourceDir || !bucket}>
-      {isProcessing ? 'Backing up...' : 'Start Backup'}
+    <button class="btn-primary" on:click={startBackup} disabled={isDisabled || !sourceDir || !bucket}>
+      {isProcessing ? 'Backing up...' : anotherOperationActive ? 'Another operation is in progress...' : 'Start Backup'}
     </button>
   </div>
 
