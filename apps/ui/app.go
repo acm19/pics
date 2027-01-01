@@ -46,6 +46,7 @@ type App struct {
 	toolsDir         string
 	toolsCleanupOnce sync.Once
 	exiftool         *exiftool.Exiftool
+	exiftoolErr      error
 	renamer          pics.DirectoryRenamer
 
 	opMu         sync.Mutex
@@ -62,27 +63,36 @@ type App struct {
 	openDirectoryDialogue func(dialogue *application.OpenFileDialogStruct) (string, error)
 }
 
+// ExiftoolStatus describes whether the bundled exiftool process initialised cleanly.
+type ExiftoolStatus struct {
+	Available bool   `json:"available"`
+	Error     string `json:"error,omitempty"`
+}
+
 // NewApp creates a new App service instance.
 func NewApp(exiftoolPath, jpegoptimPath, toolsDir string) *App {
-	// Initialise single exiftool instance for reuse
-	et, err := exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(exiftoolPath))
-	if err != nil {
-		logger.Error("Failed to initialise exiftool", "error", err)
-		// Create app without exiftool - will fail later if needed
-		return &App{
-			exiftoolPath:  exiftoolPath,
-			jpegoptimPath: jpegoptimPath,
-			toolsDir:      toolsDir,
-		}
-	}
-
-	return &App{
+	app := &App{
 		exiftoolPath:  exiftoolPath,
 		jpegoptimPath: jpegoptimPath,
 		toolsDir:      toolsDir,
-		exiftool:      et,
-		renamer:       pics.NewDirectoryRenamer(et),
 	}
+
+	var etOpts []func(*exiftool.Exiftool) error
+	if strings.TrimSpace(exiftoolPath) != "" {
+		etOpts = append(etOpts, exiftool.SetExiftoolBinaryPath(exiftoolPath))
+	}
+
+	// Initialise single exiftool instance for reuse
+	et, err := exiftool.NewExiftool(etOpts...)
+	if err != nil {
+		logger.Error("Failed to initialise exiftool", "error", err)
+		app.exiftoolErr = err
+		return app
+	}
+
+	app.exiftool = et
+	app.renamer = pics.NewDirectoryRenamerWithExiftoolPath(et, exiftoolPath)
+	return app
 }
 
 func (a *App) setApplication(app *application.App) {
@@ -237,12 +247,32 @@ func (a *App) createBackup(ctx context.Context) (pics.Backup, error) {
 	return pics.NewS3Backup(ctx)
 }
 
+// GetExiftoolStatus reports whether exiftool initialised successfully at startup.
+func (a *App) GetExiftoolStatus() ExiftoolStatus {
+	a.opMu.Lock()
+	et := a.exiftool
+	etErr := a.exiftoolErr
+	a.opMu.Unlock()
+
+	if et != nil {
+		return ExiftoolStatus{Available: true}
+	}
+	if etErr != nil {
+		return ExiftoolStatus{Available: false, Error: etErr.Error()}
+	}
+	return ExiftoolStatus{Available: false, Error: "exiftool is not available"}
+}
+
 func (a *App) snapshotExiftool() (*exiftool.Exiftool, error) {
 	a.opMu.Lock()
 	et := a.exiftool
+	etErr := a.exiftoolErr
 	a.opMu.Unlock()
 
 	if et == nil {
+		if etErr != nil {
+			return nil, fmt.Errorf("exiftool is not available: %w", etErr)
+		}
 		return nil, fmt.Errorf("exiftool is not available")
 	}
 	return et, nil
@@ -293,11 +323,11 @@ func (a *App) Parse(opts ParseOptions) error {
 
 	logger.Info("Starting parse operation", "source", sourceDir, "target", targetDir)
 
-	// Create file organiser with shared exiftool instance
-	organiser := pics.NewFileOrganiser(et)
+	// Create file organiser with shared exiftool instance and custom bundled binary path
+	organiser := pics.NewFileOrganiserWithExiftoolPath(et, a.exiftoolPath)
 
-	// Create EXIF writer with shared exiftool instance
-	exifWriter := pics.NewExifWriter(et)
+	// Create EXIF writer with shared exiftool instance and custom bundled binary path
+	exifWriter := pics.NewExifWriterWithPath(et, a.exiftoolPath)
 
 	// Create media parser with custom binary paths, organiser, and EXIF writer
 	parser := pics.NewMediaParser(a.jpegoptimPath, organiser, exifWriter)
@@ -540,9 +570,13 @@ func (a *App) Rename(opts RenameOptions) (string, error) {
 
 	a.opMu.Lock()
 	et := a.exiftool
+	etErr := a.exiftoolErr
 	renamer := a.renamer
 	a.opMu.Unlock()
 	if et == nil {
+		if etErr != nil {
+			return "", fmt.Errorf("exiftool is not available: %w", etErr)
+		}
 		return "", fmt.Errorf("exiftool is not available")
 	}
 	if renamer == nil {

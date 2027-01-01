@@ -1201,3 +1201,38 @@ func TestApp_ServiceShutdownCleansToolsDir(t *testing.T) {
 	app.cleanupToolsDir()
 	(&App{}).cleanupToolsDir()
 }
+
+func TestApp_ExiftoolStatusAndWrappedInitError(t *testing.T) {
+	emptyApp := &App{}
+	status := emptyApp.GetExiftoolStatus()
+	if status.Available || status.Error != "exiftool is not available" {
+		t.Fatalf("Expected unavailable ExiftoolStatus for empty App, got: %+v", status)
+	}
+	if err := emptyApp.Parse(ParseOptions{SourceDir: t.TempDir(), TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
+		t.Fatalf("Expected Parse unavailable error on empty App, got: %v", err)
+	}
+	if _, err := emptyApp.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !strings.Contains(err.Error(), "exiftool is not available") {
+		t.Fatalf("Expected Rename unavailable error on empty App, got: %v", err)
+	}
+
+	invalidApp := NewApp(filepath.Join(t.TempDir(), "missing-exiftool"), "", "")
+	if invalidApp.exiftoolErr == nil {
+		t.Fatal("Expected app.exiftoolErr to be recorded when initialisation fails")
+	}
+	status = invalidApp.GetExiftoolStatus()
+	if status.Available || status.Error == "" {
+		t.Fatalf("Expected unavailable ExiftoolStatus with init error, got: %+v", status)
+	}
+	if err := invalidApp.Parse(ParseOptions{SourceDir: t.TempDir(), TargetDir: t.TempDir(), MaxConcurrency: 1}); err == nil || !errors.Is(err, invalidApp.exiftoolErr) {
+		t.Fatalf("Expected Parse error to wrap exiftoolErr, got: %v", err)
+	}
+	if _, err := invalidApp.Rename(RenameOptions{Directory: t.TempDir(), NewName: "trip"}); err == nil || !errors.Is(err, invalidApp.exiftoolErr) {
+		t.Fatalf("Expected Rename error to wrap exiftoolErr, got: %v", err)
+	}
+
+	realApp := newTestAppWithRealExiftool(t)
+	status = realApp.GetExiftoolStatus()
+	if !status.Available || status.Error != "" {
+		t.Fatalf("Expected available ExiftoolStatus, got: %+v", status)
+	}
+}
