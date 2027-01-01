@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -635,4 +637,103 @@ func TestVerifyNoTargetCollisions_LstatErrorAndHardLinkSameFile(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("Expected hard-linked source/target to be recognised as same file, got: %v", err)
 	}
+}
+
+type hookExifWriter struct {
+	onWrite func(filePath string)
+}
+
+func (h *hookExifWriter) WriteOriginalFileNameIfMissing(filePath, _ string) (bool, error) {
+	if h.onWrite != nil {
+		h.onWrite(filePath)
+	}
+	return false, nil
+}
+
+func (h *hookExifWriter) WriteVideoOriginalFileNameIfMissing(filePath, _ string) (bool, error) {
+	if h.onWrite != nil {
+		h.onWrite(filePath)
+	}
+	return false, nil
+}
+
+func TestFileRenamer_ErrorPaths(t *testing.T) {
+	et := createTestExiftool(t)
+	ext := NewExtensions()
+
+	t.Run("target directory creation failure", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("Skipping chmod 0555 test on Windows or root")
+		}
+
+		tmpDir := t.TempDir()
+		srcDir := filepath.Join(tmpDir, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("Failed to create srcDir: %v", err)
+		}
+		createFile(t, srcDir, "clip.mov")
+
+		// A non-existent targetDir inside a read-only parent lets os.Lstat
+		// return ENOENT during collision validation and forces os.MkdirAll
+		// to fail with EACCES.
+		readOnlyParent := filepath.Join(tmpDir, "readonly_parent")
+		if err := os.MkdirAll(readOnlyParent, 0755); err != nil {
+			t.Fatalf("Failed to create readOnlyParent: %v", err)
+		}
+		if err := os.Chmod(readOnlyParent, 0555); err != nil {
+			t.Fatalf("Failed to chmod readOnlyParent: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(readOnlyParent, 0755)
+		})
+
+		targetDir := filepath.Join(readOnlyParent, "target")
+		renamer := NewFileRenamer(et)
+		_, err := renamer.MoveAndRenameFilesWithPattern(srcDir, targetDir, "trip", ext.IsVideo, nil)
+		if err == nil {
+			t.Fatal("Expected error when targetDir cannot be created")
+		}
+		if !strings.Contains(err.Error(), "failed to create target directory") {
+			t.Fatalf("Expected target directory creation error, got: %v", err)
+		}
+	})
+
+	t.Run("phase 1 rename failure", func(t *testing.T) {
+		testDir := t.TempDir()
+		createFile(t, testDir, "photo.jpg")
+
+		renamer := &fileRenamer{
+			et:            et,
+			dateExtractor: NewFileDateExtractor(et),
+			exifWriter: &hookExifWriter{
+				onWrite: func(filePath string) {
+					_ = os.Remove(filePath)
+				},
+			},
+		}
+		if _, err := renamer.RenameFilesWithPattern(testDir, "trip", ext.IsImage, nil); err == nil {
+			t.Fatal("Expected Phase 1 rename error when source disappears")
+		}
+	})
+
+	t.Run("phase 2 rename failure", func(t *testing.T) {
+		testDir := t.TempDir()
+		createFile(t, testDir, "photo.jpg")
+
+		finalPath := filepath.Join(testDir, "trip_00001.jpg")
+		renamer := &fileRenamer{
+			et:            et,
+			dateExtractor: NewFileDateExtractor(et),
+			exifWriter: &hookExifWriter{
+				onWrite: func(string) {
+					// Create a non-empty directory at the Phase 2 destination so os.Rename fails
+					_ = os.MkdirAll(finalPath, 0755)
+					_ = os.WriteFile(filepath.Join(finalPath, "blocker"), []byte("x"), 0644)
+				},
+			},
+		}
+		if _, err := renamer.RenameFilesWithPattern(testDir, "trip", ext.IsImage, nil); err == nil {
+			t.Fatal("Expected Phase 2 rename error when final destination is a non-empty directory")
+		}
+	})
 }

@@ -325,7 +325,7 @@ func discoverDirectoryLiveVideos(dir string, et *exiftool.Exiftool, ext Extensio
 		for _, m := range existingLiveMOVs {
 			if !matchedExisting[m] {
 				logger.Warn("Orphaned live video has no matching HEIC file, leaving untouched", "file", m)
-				pairing.untouchedOrphans[filepath.Base(m)] = true
+				pairing.untouchedOrphans[strings.ToLower(filepath.Base(m))] = true
 			}
 		}
 	}
@@ -352,6 +352,71 @@ type liveVideoMove struct {
 	finalPath string
 }
 
+func buildLiveVideoMoves(renamedImages []RenamedFile, pairing *liveVideoPairing, liveVideosDir string) ([]liveVideoMove, error) {
+	var moves []liveVideoMove
+	pairedLiveSrc := make(map[string]bool)
+	cleanLiveDir := filepath.Clean(liveVideosDir)
+
+	for _, rf := range renamedImages {
+		liveSrc, ok := pairing.heicToLiveMov[rf.OldPath]
+		if !ok {
+			continue
+		}
+		newStem := fileStem(rf.NewPath)
+		movExt := strings.ToLower(filepath.Ext(liveSrc))
+		finalName := newStem + movExt
+
+		if pairing.untouchedOrphans[strings.ToLower(finalName)] {
+			return nil, fmt.Errorf("cannot rename live video %s to %s: target collides with orphaned file in %s", filepath.Base(liveSrc), finalName, liveVideosDir)
+		}
+
+		if filepath.Clean(filepath.Dir(liveSrc)) == cleanLiveDir {
+			pairedLiveSrc[filepath.Base(liveSrc)] = true
+		}
+
+		moves = append(moves, liveVideoMove{
+			srcPath:   liveSrc,
+			finalPath: filepath.Join(liveVideosDir, finalName),
+		})
+	}
+
+	if len(moves) == 0 {
+		return nil, nil
+	}
+
+	// Verify liveVideosDir itself is not a non-directory and contains no colliding
+	// non-paired entry (such as a 0-byte file, broken symlink, or subdirectory).
+	info, err := os.Lstat(liveVideosDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("failed to inspect %s: %w", liveVideosDir, err)
+		}
+		return moves, nil
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s exists and is not a directory", liveVideosDir)
+	}
+
+	existingEntries, err := os.ReadDir(liveVideosDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", liveVideosDir, err)
+	}
+	existingNonPaired := make(map[string]bool, len(existingEntries))
+	for _, entry := range existingEntries {
+		if !pairedLiveSrc[entry.Name()] {
+			existingNonPaired[strings.ToLower(entry.Name())] = true
+		}
+	}
+	for _, mv := range moves {
+		finalName := filepath.Base(mv.finalPath)
+		if existingNonPaired[strings.ToLower(finalName)] {
+			return nil, fmt.Errorf("cannot rename live video %s to %s: target collides with existing entry in %s", filepath.Base(mv.srcPath), finalName, liveVideosDir)
+		}
+	}
+
+	return moves, nil
+}
+
 // renameImagesAndLiveVideos renames all images in dir sequentially and moves/renames each paired
 // live MOV video into dir/live_videos/ with the exact filename stem assigned to its HEIC photo.
 func renameImagesAndLiveVideos(
@@ -372,34 +437,19 @@ func renameImagesAndLiveVideos(
 		}
 	}
 
-	renamedImages, err := fileRenamer.RenameFilesWithPatternMapping(dir, baseName, ext.IsImage, progressChan)
+	liveVideosDir := filepath.Join(dir, liveVideosDirName)
+	var moves []liveVideoMove
+	renamedImages, err := fileRenamer.renameFilesWithValidation(dir, baseName, ext.IsImage, func(planned []RenamedFile) error {
+		var buildErr error
+		moves, buildErr = buildLiveVideoMoves(planned, pairing, liveVideosDir)
+		return buildErr
+	}, progressChan)
 	if err != nil {
 		return err
 	}
 
 	if len(renamedImages) > 0 {
 		logger.Info("Renaming images", "count", len(renamedImages), "pattern", baseName)
-	}
-
-	liveVideosDir := filepath.Join(dir, liveVideosDirName)
-	var moves []liveVideoMove
-	for _, rf := range renamedImages {
-		liveSrc, ok := pairing.heicToLiveMov[rf.OldPath]
-		if !ok {
-			continue
-		}
-		newStem := fileStem(rf.NewPath)
-		movExt := strings.ToLower(filepath.Ext(liveSrc))
-		finalName := newStem + movExt
-
-		if pairing.untouchedOrphans[finalName] {
-			return fmt.Errorf("cannot rename live video %s to %s: target collides with orphaned file in %s", filepath.Base(liveSrc), finalName, liveVideosDir)
-		}
-
-		moves = append(moves, liveVideoMove{
-			srcPath:   liveSrc,
-			finalPath: filepath.Join(liveVideosDir, finalName),
-		})
 	}
 
 	if len(moves) == 0 {
