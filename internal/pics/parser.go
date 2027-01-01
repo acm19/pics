@@ -337,6 +337,20 @@ func (p *mediaParser) hasSiblingHEIC(filePath string, cache map[string]map[strin
 	return ok
 }
 
+// copyAndClose copies all bytes from src to dst and explicitly closes dst,
+// returning any copy error first or else any close error.
+func copyAndClose(dst io.WriteCloser, src io.Reader) (int64, error) {
+	bytesWritten, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return bytesWritten, copyErr
+	}
+	if closeErr != nil {
+		return bytesWritten, closeErr
+	}
+	return bytesWritten, nil
+}
+
 // copyFilePreserveTime copies a file and preserves its modification time
 func copyFilePreserveTime(src, dst string) error {
 	logger.Debug("Starting file copy", "from", src, "to", dst)
@@ -359,10 +373,10 @@ func copyFilePreserveTime(src, dst string) error {
 		logger.Debug("Failed to create destination file", "file", dst, "error", err)
 		return err
 	}
-	defer dstFile.Close()
 
-	bytesWritten, err := io.Copy(dstFile, srcFile)
+	bytesWritten, err := copyAndClose(dstFile, srcFile)
 	if err != nil {
+		_ = os.Remove(dst)
 		logger.Debug("Failed to copy file contents", "from", src, "to", dst, "error", err)
 		return err
 	}
