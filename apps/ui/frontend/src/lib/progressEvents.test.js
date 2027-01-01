@@ -54,3 +54,15 @@ test('subscribeProgress forwards valid progress payloads and cleans up on unsubs
   assert.equal(unsubscribed, true);
   assert.equal(listener, null);
 });
+
+test('subscribeProgress subscribes to a custom scoped event name', () => {
+  let registeredName = null;
+  const stubEvents = {
+    On(name) {
+      registeredName = name;
+      return () => {};
+    },
+  };
+  subscribeProgress(stubEvents, () => {}, 'parse:progress');
+  assert.equal(registeredName, 'parse:progress');
+});
