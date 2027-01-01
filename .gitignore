@@ -14,7 +14,7 @@ apps/ui/build/
 # Frontend
 apps/ui/frontend/node_modules/
 apps/ui/frontend/dist/
-apps/ui/frontend/src/lib/wailsjs/
+apps/ui/frontend/bindings/
 
 # Agent guidelines
 .claude/

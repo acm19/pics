@@ -6,8 +6,8 @@ BINARY_NAME_UI=pics-ui
 # Tool versions
 # renovate: datasource=go depName=github.com/goreleaser/goreleaser/v2
 GORELEASER_VERSION=v2.20.7
-# renovate: datasource=go depName=github.com/wailsapp/wails/v2
-WAILS_VERSION=v2.17.8
+# renovate: datasource=go depName=github.com/wailsapp/wails/v3
+WAILS_VERSION=v3.2.0
 # renovate: datasource=github-tags depName=exiftool/exiftool versioning=loose
 EXIFTOOL_VERSION=13.72
 # renovate: datasource=github-releases depName=tjko/jpegoptim extractVersion=^v(?<version>.*)$
@@ -19,7 +19,7 @@ JPEGOPTIM_WINDOWS_ASSET=jpegoptim-1.5.6-rel1-win64-msvc-2022-mozjpeg331-static-l
 
 # Tool commands
 GORELEASER := go run github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
-WAILS := go run github.com/wailsapp/wails/v2/cmd/wails@$(WAILS_VERSION)
+WAILS := go run github.com/wailsapp/wails/v3/cmd/wails3@$(WAILS_VERSION)
 
 .DEFAULT_GOAL := help
 
@@ -103,7 +103,11 @@ build-ui: \
 	apps/ui/build/resources/linux/exiftool \
 	apps/ui/build/resources/linux/jpegoptim
 	echo "Building UI..."
-	cd apps/ui && $(WAILS) build -tags webkit2_41
+	mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
+	cd apps/ui && $(WAILS) generate bindings
+	cd apps/ui/frontend && npm ci && npm run build
+	mkdir -p apps/ui/build/bin
+	cd apps/ui && go build -tags production -trimpath -ldflags="-s -w" -o build/bin/$(BINARY_NAME_UI) .
 	echo "✓ Built $(BINARY_NAME_UI)"
 
 .PHONY: build-all
@@ -115,7 +119,38 @@ build-all: build-cli build-ui
 .SILENT: dev-ui
 dev-ui:
 	echo "Starting UI in development mode..."
-	cd apps/ui && $(WAILS) dev -tags webkit2_41
+	mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
+	cd apps/ui && $(WAILS) generate bindings
+	if [ ! -x apps/ui/frontend/node_modules/.bin/vite ]; then \
+		cd apps/ui/frontend && npm ci; \
+	fi
+	set -eu; \
+		if curl -fsS http://127.0.0.1:9245 >/dev/null 2>&1; then \
+			echo "Error: port 9245 is already in use." >&2; \
+			exit 1; \
+		fi; \
+		(cd apps/ui/frontend && exec ./node_modules/.bin/vite) & \
+		VITE_PID=$$!; \
+		trap 'kill "$$VITE_PID" 2>/dev/null || true; wait "$$VITE_PID" 2>/dev/null || true' EXIT; \
+		trap 'exit 130' INT; \
+		trap 'exit 143' TERM; \
+		ready=0; \
+		for _ in $$(seq 1 30); do \
+			if ! kill -0 "$$VITE_PID" 2>/dev/null; then \
+				echo "Error: Vite dev server exited unexpectedly." >&2; \
+				exit 1; \
+			fi; \
+			if curl -fsS http://127.0.0.1:9245 >/dev/null 2>&1; then \
+				ready=1; \
+				break; \
+			fi; \
+			sleep 0.5; \
+		done; \
+		if [ "$$ready" -ne 1 ]; then \
+			echo "Error: Vite dev server did not become ready on http://127.0.0.1:9245." >&2; \
+			exit 1; \
+		fi; \
+		cd apps/ui && FRONTEND_DEVSERVER_URL=http://127.0.0.1:9245 go run .
 
 .PHONY: run
 .SILENT: run
@@ -126,9 +161,11 @@ run:
 .SILENT: test
 test:
 	echo "Running tests..."
+	mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
 	go test -v ./...
 	cd apps/cli && go test -v ./...
 	cd apps/ui && go test -v ./...
+	cd apps/ui/frontend && npm test
 	echo "✓ All tests passed"
 
 .PHONY: tidy

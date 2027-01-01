@@ -52,31 +52,40 @@ jobs:
           node-version: '26'
 
       - name: Install Linux dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
 
       - name: Install Wails
-        # renovate: datasource=go depName=github.com/wailsapp/wails/v2
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.8
+        # renovate: datasource=go depName=github.com/wailsapp/wails/v3
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0
 
       - name: Download platform binaries
         run: |
           make apps/ui/build/resources/linux/exiftool
           make apps/ui/build/resources/linux/jpegoptim
 
-      - name: Install frontend dependencies
-        working-directory: apps/ui/frontend
-        run: npm ci
-
       - name: Create frontend dist placeholder
         run: mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
 
+      - name: Generate Wails frontend bindings
+        working-directory: apps/ui
+        run: wails3 generate bindings
+
+      - name: Build frontend
+        working-directory: apps/ui/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
       - name: Run UI tests
         working-directory: apps/ui
-        run: go test -tags webkit2_41 -v ./...
+        run: go test -v ./...
 
       - name: Build UI
         working-directory: apps/ui
-        run: wails build -tags webkit2_41 -platform linux/amd64 -ldflags "-X main.version=${GITHUB_REF_NAME#v}"
+        run: |
+          mkdir -p build/bin
+          go build -tags production -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME#v}" -o build/bin/pics-ui .
 
       - name: Package artefact
         run: |
@@ -111,8 +120,8 @@ jobs:
           node-version: '26'
 
       - name: Install Wails
-        # renovate: datasource=go depName=github.com/wailsapp/wails/v2
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.8
+        # renovate: datasource=go depName=github.com/wailsapp/wails/v3
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0
 
       - name: Install make
         run: choco install make -y
@@ -123,13 +132,21 @@ jobs:
           make apps/ui/build/resources/windows/exiftool.exe
           make apps/ui/build/resources/windows/jpegoptim.exe
 
-      - name: Install frontend dependencies
-        working-directory: apps/ui/frontend
-        run: npm ci
-
       - name: Create frontend dist placeholder
         shell: bash
         run: mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
+
+      - name: Generate Wails frontend bindings
+        shell: bash
+        working-directory: apps/ui
+        run: wails3 generate bindings
+
+      - name: Build frontend
+        working-directory: apps/ui/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
 
       - name: Run UI tests
         working-directory: apps/ui
@@ -138,7 +155,9 @@ jobs:
       - name: Build UI
         shell: bash
         working-directory: apps/ui
-        run: wails build -platform windows/amd64 -ldflags "-X main.version=${GITHUB_REF_NAME#v}"
+        run: |
+          mkdir -p build/bin
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -trimpath -ldflags "-s -w -H windowsgui -X main.version=${GITHUB_REF_NAME#v}" -o build/bin/pics-ui.exe .
 
       - name: Package artefact
         shell: pwsh
@@ -173,20 +192,27 @@ jobs:
           node-version: '26'
 
       - name: Install Wails
-        # renovate: datasource=go depName=github.com/wailsapp/wails/v2
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.8
+        # renovate: datasource=go depName=github.com/wailsapp/wails/v3
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0
 
       - name: Download platform binaries
         run: |
           make apps/ui/build/resources/darwin/exiftool
           make apps/ui/build/resources/darwin/jpegoptim
 
-      - name: Install frontend dependencies
-        working-directory: apps/ui/frontend
-        run: npm ci
-
       - name: Create frontend dist placeholder
         run: mkdir -p apps/ui/frontend/dist && touch apps/ui/frontend/dist/.gitkeep
+
+      - name: Generate Wails frontend bindings
+        working-directory: apps/ui
+        run: wails3 generate bindings
+
+      - name: Build frontend
+        working-directory: apps/ui/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
 
       - name: Run UI tests
         working-directory: apps/ui
@@ -194,7 +220,43 @@ jobs:
 
       - name: Build UI (Universal)
         working-directory: apps/ui
-        run: wails build -platform darwin/universal -ldflags "-X main.version=${GITHUB_REF_NAME#v}"
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p build/bin
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-mmacosx-version-min=12.0" CGO_LDFLAGS="-mmacosx-version-min=12.0" MACOSX_DEPLOYMENT_TARGET=12.0 \
+            go build -tags production -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o build/bin/pics-ui-amd64 .
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 CGO_CFLAGS="-mmacosx-version-min=12.0" CGO_LDFLAGS="-mmacosx-version-min=12.0" MACOSX_DEPLOYMENT_TARGET=12.0 \
+            go build -tags production -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o build/bin/pics-ui-arm64 .
+          lipo -create -output build/bin/pics-ui build/bin/pics-ui-amd64 build/bin/pics-ui-arm64
+          rm -f build/bin/pics-ui-amd64 build/bin/pics-ui-arm64
+          rm -rf build/bin/pics-ui.app
+          mkdir -p build/bin/pics-ui.app/Contents/MacOS build/bin/pics-ui.app/Contents/Resources
+          cp build/bin/pics-ui build/bin/pics-ui.app/Contents/MacOS/pics-ui
+          cat > build/bin/pics-ui.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>pics-ui</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.acm19.pics-ui</string>
+            <key>CFBundleName</key>
+            <string>Pics UI</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - build/bin/pics-ui.app
 
       - name: Package artefact
         run: |

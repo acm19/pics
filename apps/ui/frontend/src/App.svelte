@@ -4,6 +4,7 @@
   import Rename from './lib/components/Rename.svelte';
   import Backup from './lib/components/Backup.svelte';
   import Restore from './lib/components/Restore.svelte';
+  import { GetVersion } from '../bindings/github.com/acm19/pics/apps/ui/app.js';
 
   let activeTab = 'parse';
   let version = 'dev';
@@ -17,8 +18,6 @@
 
   onMount(async () => {
     try {
-      // Import Wails runtime dynamically (will be generated after first build)
-      const { GetVersion } = await import('./lib/wailsjs/go/main/App');
       version = await GetVersion();
     } catch (err) {
       console.log('Wails runtime not yet available:', err);

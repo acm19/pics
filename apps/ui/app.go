@@ -5,24 +5,36 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/acm19/pics/internal/logger"
 	"github.com/acm19/pics/internal/pics"
 	"github.com/barasher/go-exiftool"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-// App struct
+var (
+	_ application.ServiceStartup  = (*App)(nil)
+	_ application.ServiceShutdown = (*App)(nil)
+)
+
+// App exposes backend operations as a Wails v3 service.
 type App struct {
-	ctx            context.Context
-	exiftoolPath   string
-	jpegoptimPath  string
-	progressChan   chan pics.ProgressEvent
-	exiftool       *exiftool.Exiftool
-	renamer        pics.DirectoryRenamer
+	ctx                   context.Context
+	app                   *application.App
+	exiftoolPath          string
+	jpegoptimPath         string
+	progressChan          chan pics.ProgressEvent
+	progressDone          chan struct{}
+	shutdownOnce          sync.Once
+	exiftool              *exiftool.Exiftool
+	renamer               pics.DirectoryRenamer
+	emitEvent             func(name string, data any)
+	currentWindow         func() application.Window
+	openDirectoryDialogue func(dialogue *application.OpenFileDialogStruct) (string, error)
 }
 
-// NewApp creates a new App application struct
+// NewApp creates a new App service instance.
 func NewApp(exiftoolPath, jpegoptimPath string) *App {
 	// Initialise single exiftool instance for reuse
 	et, err := exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(exiftoolPath))
@@ -45,39 +57,64 @@ func NewApp(exiftoolPath, jpegoptimPath string) *App {
 	}
 }
 
-// startup is called when the app starts
-func (a *App) startup(ctx context.Context) {
+func (a *App) setApplication(app *application.App) {
+	a.app = app
+}
+
+// ServiceStartup is called by Wails when the application starts.
+func (a *App) ServiceStartup(ctx context.Context, _ application.ServiceOptions) error {
 	a.ctx = ctx
 	logger.Info("Application started", "version", version)
 
-	// Start progress event listener
+	a.progressDone = make(chan struct{})
 	go a.listenForProgress()
+	return nil
 }
 
-// domReady is called after the front-end dom has been loaded
-func (a *App) domReady(ctx context.Context) {
-	logger.Debug("DOM ready")
+// ServiceShutdown is called by Wails when the application terminates.
+func (a *App) ServiceShutdown() error {
+	var closeErr error
+	a.shutdownOnce.Do(func() {
+		logger.Info("Application shutting down")
+		if a.progressChan != nil {
+			close(a.progressChan)
+		}
+		if a.progressDone != nil {
+			<-a.progressDone
+		}
+		if a.exiftool != nil {
+			closeErr = a.exiftool.Close()
+			a.exiftool = nil
+			a.renamer = nil
+		}
+	})
+	return closeErr
 }
 
-// shutdown is called at application termination
-func (a *App) shutdown(ctx context.Context) {
-	logger.Info("Application shutting down")
-	close(a.progressChan)
-	if a.exiftool != nil {
-		a.exiftool.Close()
-	}
-}
-
-// listenForProgress listens for progress events and emits them to the frontend
+// listenForProgress listens for progress events and emits them to the frontend.
 func (a *App) listenForProgress() {
+	if a.progressDone != nil {
+		defer close(a.progressDone)
+	}
 	for event := range a.progressChan {
-		runtime.EventsEmit(a.ctx, "progress", map[string]any{
+		payload := map[string]any{
 			"stage":   event.Stage,
 			"current": event.Current,
 			"total":   event.Total,
 			"message": event.Message,
 			"file":    event.File,
-		})
+		}
+		a.emitProgress("progress", payload)
+	}
+}
+
+func (a *App) emitProgress(name string, payload any) {
+	if a.emitEvent != nil {
+		a.emitEvent(name, payload)
+		return
+	}
+	if a.app != nil {
+		a.app.Event.Emit(name, payload)
 	}
 }
 
@@ -212,15 +249,32 @@ func (a *App) Rename(opts RenameOptions) error {
 	return nil
 }
 
-// SelectDirectory opens a directory selection dialog
+// SelectDirectory opens a native directory selection dialogue.
 func (a *App) SelectDirectory() (string, error) {
-	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "Select Directory",
-	})
-	if err != nil {
-		return "", err
+	if a.app == nil {
+		return "", fmt.Errorf("application is not initialised")
 	}
-	return dir, nil
+
+	dialogue := a.app.Dialog.OpenFile().
+		SetTitle("Select Directory").
+		CanChooseDirectories(true).
+		CanChooseFiles(false).
+		CanCreateDirectories(true)
+
+	var window application.Window
+	if a.currentWindow != nil {
+		window = a.currentWindow()
+	} else {
+		window = a.app.Window.Current()
+	}
+	if window != nil {
+		dialogue.AttachToWindow(window)
+	}
+
+	if a.openDirectoryDialogue != nil {
+		return a.openDirectoryDialogue(dialogue)
+	}
+	return dialogue.PromptForSingleSelection()
 }
 
 // GetVersion returns the application version

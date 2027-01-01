@@ -45,13 +45,13 @@ Commits should follow [Linus Torvalds's commit message guidelines](https://githu
 - **System dependencies** (Linux only):
   ```bash
   # Ubuntu/Debian
-  sudo apt-get install libgtk-3-dev libwebkit2gtk-4.1-dev
+  sudo apt-get install libgtk-4-dev libwebkitgtk-6.0-dev
 
   # Fedora/RHEL
-  sudo dnf install gtk3-devel webkit2gtk4.1-devel
+  sudo dnf install gtk4-devel webkitgtk6.0-devel
 
   # Arch
-  sudo pacman -S gtk3 webkit2gtk-4.1
+  sudo pacman -S gtk4 webkitgtk-6.0
   ```
 
 ### Project Structure
@@ -132,14 +132,14 @@ After installing Go, open a new terminal session or run:
 source ~/.bashrc  # or ~/.profile
 ```
 
-#### "Package webkit2gtk-4.0 was not found"
-Install the correct version for your system:
+#### "Package webkitgtk-6.0 was not found"
+Install the GTK4 and WebKitGTK 6.0 development headers required by Wails v3:
 ```bash
-# Ubuntu/Debian (newer versions use 4.1)
-sudo apt-get install libwebkit2gtk-4.1-dev
+# Ubuntu/Debian
+sudo apt-get install libgtk-4-dev libwebkitgtk-6.0-dev
 ```
 
-#### "make: wails: command not found"
+#### "make: wails3: command not found"
 The Makefile uses `go run` to execute Wails, so no global installation is needed. Just ensure Go is in your PATH.
 
 ### Code Style

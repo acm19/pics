@@ -11,14 +11,7 @@
   ],
   "packageRules": [
     {
-      "description": "Keep Wails on v2.x across Go modules, Makefile, and CI until manual v3 migration (#102)",
-      "matchPackageNames": [
-        "github.com/wailsapp/wails/v2"
-      ],
-      "allowedVersions": "<3.0.0"
-    },
-    {
-      "description": "Prevent major bumps on custom-managed Go tools whose /v2 module path is hardcoded",
+      "description": "Prevent major bumps on custom-managed Go tools whose major version path is hardcoded",
       "matchManagers": [
         "custom.regex"
       ],
