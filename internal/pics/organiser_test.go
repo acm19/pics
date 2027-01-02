@@ -499,18 +499,25 @@ func TestFileOrganiser_UniquePathInDir_AndIncrementalNoNewVideos(t *testing.T) {
 		t.Errorf("Expected %s, got %s", want, got)
 	}
 
-	// Non-IsNotExist stat error (e.g. ENOTDIR when parent is a file, or ELOOP on suffixed candidate)
+	// Non-IsNotExist Lstat error (ENOTDIR when parent is a file)
 	notADir := createFile(t, tmpDir, "not_a_dir")
 	if _, err := uniquePathInDir(notADir, "clip.mov"); err == nil {
 		t.Error("Expected error from uniquePathInDir when parent path is a file")
 	}
-	loopCandidate := filepath.Join(tmpDir, "clip_2.mov")
-	if err := os.Symlink(loopCandidate, loopCandidate); err != nil {
-		t.Fatalf("Failed to create symlink loop: %v", err)
-	}
-	if _, err := uniquePathInDir(tmpDir, "clip.mov"); err == nil {
-		t.Error("Expected error from uniquePathInDir when suffixed candidate stat fails with ELOOP")
-	}
+	// Symlink loop at suffixed candidate is treated as occupied by os.Lstat, advancing to _3
+	t.Run("symlink loop candidate treated as occupied", func(t *testing.T) {
+		loopCandidate := filepath.Join(tmpDir, "clip_2.mov")
+		if err := os.Symlink(loopCandidate, loopCandidate); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+		gotNext, err := uniquePathInDir(tmpDir, "clip.mov")
+		if err != nil {
+			t.Fatalf("Expected uniquePathInDir to skip occupied symlink loop, got: %v", err)
+		}
+		if wantNext := filepath.Join(tmpDir, "clip_3.mov"); gotNext != wantNext {
+			t.Errorf("Expected %s, got %s", wantNext, gotNext)
+		}
+	})
 
 	// Non-IsNotExist stat error on videos/ directory in organiseVideos
 	organiser := NewFileOrganiser(createTestExiftool(t))
@@ -524,17 +531,19 @@ func TestFileOrganiser_UniquePathInDir_AndIncrementalNoNewVideos(t *testing.T) {
 		t.Error("Expected error when stat on videos/ fails with ELOOP")
 	}
 
-	// Non-IsNotExist stat error inside existing videos/ during incremental uniquePathInDir resolution
-	_, incTarget := createDirs(t, t.TempDir())
-	incDateDir := createDateDir(t, incTarget, "2023 06 June 15")
-	incVideos := createDateDir(t, incDateDir, "videos")
-	createFile(t, incDateDir, "dup.mov")
-	loopDup := filepath.Join(incVideos, "dup.mov")
-	if err := os.Symlink(loopDup, loopDup); err != nil {
-		t.Fatalf("Failed to create dup symlink loop: %v", err)
-	}
-	if err := organiser.OrganiseVideosAndRenameImages(incTarget, nil); err == nil {
-		t.Error("Expected error when uniquePathInDir fails inside existing videos/")
+	// Non-IsNotExist Lstat error inside existing videos/ during incremental uniquePathInDir resolution
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		_, incTarget := createDirs(t, t.TempDir())
+		incDateDir := createDateDir(t, incTarget, "2023 06 June 15")
+		incVideos := createDateDir(t, incDateDir, "videos")
+		createFile(t, incDateDir, "dup.mov")
+		if err := os.Chmod(incVideos, 0000); err != nil {
+			t.Fatalf("Failed to chmod incVideos: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(incVideos, 0755) })
+		if err := organiser.OrganiseVideosAndRenameImages(incTarget, nil); err == nil {
+			t.Error("Expected error when uniquePathInDir fails with EACCES inside existing videos/")
+		}
 	}
 
 	// Test incremental OrganiseVideosAndRenameImages when videos/ exists with no new normal videos
@@ -820,4 +829,149 @@ func TestFileOrganiser_SkipsHiddenDotFiles(t *testing.T) {
 	assertFileExists(t, filepath.Join(dateDir, "._CLIP_0001.mov"))
 	assertFileNotExists(t, filepath.Join(videosDir, "._CLIP_0001.mov"))
 	assertFileExists(t, filepath.Join(videosDir, "2023_06_June_15_00001.mov"))
+}
+
+func TestFileOrganiser_OrganiseByDate_CollisionResolution(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createDirs(t, tmpDir)
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.Local)
+	destDir := createDateDir(t, targetDir, "2023 06 June 15")
+
+	// Pre-existing files in target date dir that must NOT be overwritten
+	if err := os.WriteFile(filepath.Join(destDir, "photo.jpg"), []byte("existing-photo"), 0644); err != nil {
+		t.Fatalf("Failed to write existing photo: %v", err)
+	}
+	// Pre-existing HEIC only (no MOV) to verify paired HEIC+MOV both receive _1 suffix together
+	if err := os.WriteFile(filepath.Join(destDir, "IMG_0001.HEIC"), []byte("existing-heic"), 0644); err != nil {
+		t.Fatalf("Failed to write existing heic: %v", err)
+	}
+	// Pre-existing MOV for a case-different pair where MOV sorts before HEIC ('I' < 'i')
+	if err := os.WriteFile(filepath.Join(destDir, "IMG_0002.MOV"), []byte("existing-mov"), 0644); err != nil {
+		t.Fatalf("Failed to write existing mov: %v", err)
+	}
+
+	// Incoming files (lowercase img_0001.MOV sorts after IMG_0001_1.mov so reservedPaths is exercised directly before img_0001.MOV is moved)
+	createFileWithDate(t, sourceDir, "photo.jpg", testDate)
+	createFileWithDate(t, sourceDir, "IMG_0001.HEIC", testDate)
+	createFileWithDate(t, sourceDir, "img_0001.MOV", testDate)
+	// Incoming unpaired file with differing case (.mov vs reserved .MOV) must not collide on case-insensitive FS
+	createFileWithDate(t, sourceDir, "IMG_0001_1.mov", testDate)
+	// Pair where MOV ('I') sorts alphabetically before HEIC ('i'), testing movToHEIC branch
+	createFileWithDate(t, sourceDir, "IMG_0002.MOV", testDate)
+	createFileWithDate(t, sourceDir, "img_0002.heic", testDate)
+
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	if err := organiser.OrganiseByDate(sourceDir, targetDir, nil); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	// Existing files preserved untouched
+	gotPhoto, err := os.ReadFile(filepath.Join(destDir, "photo.jpg"))
+	if err != nil {
+		t.Fatalf("Failed to read existing photo.jpg: %v", err)
+	}
+	if string(gotPhoto) != "existing-photo" {
+		t.Errorf("Existing photo.jpg was overwritten: got %q", string(gotPhoto))
+	}
+	gotHeic, err := os.ReadFile(filepath.Join(destDir, "IMG_0001.HEIC"))
+	if err != nil {
+		t.Fatalf("Failed to read existing IMG_0001.HEIC: %v", err)
+	}
+	if string(gotHeic) != "existing-heic" {
+		t.Errorf("Existing IMG_0001.HEIC was overwritten: got %q", string(gotHeic))
+	}
+	gotMov, err := os.ReadFile(filepath.Join(destDir, "IMG_0002.MOV"))
+	if err != nil {
+		t.Fatalf("Failed to read existing IMG_0002.MOV: %v", err)
+	}
+	if string(gotMov) != "existing-mov" {
+		t.Errorf("Existing IMG_0002.MOV was overwritten: got %q", string(gotMov))
+	}
+
+	// Unpaired collision resolved to _1
+	assertFileExists(t, filepath.Join(destDir, "photo_1.jpg"))
+
+	// Paired IMG_0001 HEIC & MOV stayed synced at _1
+	assertFileExists(t, filepath.Join(destDir, "IMG_0001_1.HEIC"))
+	assertFileExists(t, filepath.Join(destDir, "IMG_0001_1.MOV"))
+	// Incoming unpaired IMG_0001_1.mov avoided the case-insensitively reserved IMG_0001_1.MOV path
+	assertFileExists(t, filepath.Join(destDir, "IMG_0001_1_1.mov"))
+
+	// Paired img_0002.heic & IMG_0002.MOV stayed synced on the HEIC stem at _1
+	assertFileExists(t, filepath.Join(destDir, "img_0002_1.heic"))
+	assertFileExists(t, filepath.Join(destDir, "img_0002_1.MOV"))
+}
+
+func TestFileOrganiser_UniquePairPathsInDir_StatErrors(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Dangling symlink at candidate must be treated as occupied by os.Lstat
+	t.Run("dangling symlink treated as occupied", func(t *testing.T) {
+		dangling := filepath.Join(tmpDir, "dangling.jpg")
+		if err := os.Symlink(filepath.Join(tmpDir, "missing-target.jpg"), dangling); err != nil {
+			t.Skipf("Skipping symlink assertion: %v", err)
+		}
+		free, err := pathAvailable(dangling, nil)
+		if err != nil {
+			t.Fatalf("Expected nil error for dangling symlink, got: %v", err)
+		}
+		if free {
+			t.Error("Expected dangling symlink candidate to be treated as occupied")
+		}
+	})
+
+	// Regular file used as parent dir triggers ENOTDIR on os.Lstat
+	notADir := filepath.Join(tmpDir, "not_a_dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0644); err != nil {
+		t.Fatalf("Failed to create not_a_dir: %v", err)
+	}
+	if _, _, err := uniquePairPathsInDir(notADir, "loop.HEIC", "loop.MOV", nil); err == nil {
+		t.Error("Expected error when HEIC candidate Lstat fails with ENOTDIR")
+	}
+
+	// MOV candidate Lstat failure when HEIC candidate is free (tested via non-existent HEIC + unreadable MOV check or ENOTDIR)
+	if _, _, err := uniquePairPathsInDir(tmpDir, "free.HEIC", filepath.Join("not_a_dir", "bad.MOV"), nil); err == nil {
+		t.Error("Expected error when MOV candidate Lstat fails with ENOTDIR")
+	}
+
+	// Error propagation through resolveOrganiseDestPath for heicToMov, movToHEIC, and unpaired
+	if _, err := resolveOrganiseDestPath("/src/loop.HEIC", "loop.HEIC", notADir, map[string]string{"/src/loop.HEIC": "/src/loop.MOV"}, nil, map[string]string{}, map[string]bool{}); err == nil {
+		t.Error("Expected error from resolveOrganiseDestPath for heicToMov")
+	}
+	if _, err := resolveOrganiseDestPath("/src/loop.MOV", "loop.MOV", notADir, nil, map[string]string{"/src/loop.MOV": "/src/loop.HEIC"}, map[string]string{}, map[string]bool{}); err == nil {
+		t.Error("Expected error from resolveOrganiseDestPath for movToHEIC")
+	}
+	if _, err := resolveOrganiseDestPath("/src/loop.HEIC", "loop.HEIC", notADir, nil, nil, map[string]string{}, map[string]bool{}); err == nil {
+		t.Error("Expected error from resolveOrganiseDestPath for unpaired file")
+	}
+
+	// OrganiseByDate propagates resolveOrganiseDestPath error (EACCES on Lstat inside locked dateDir)
+	organiser := NewFileOrganiser(createTestExiftool(t))
+	testDate := time.Date(2023, 6, 15, 10, 0, 0, 0, time.Local)
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		srcDir, tgtDir := createDirs(t, t.TempDir())
+		createFileWithDate(t, srcDir, "bad.jpg", testDate)
+		dateDir := createDateDir(t, tgtDir, "2023 06 June 15")
+		if err := os.Chmod(dateDir, 0000); err != nil {
+			t.Fatalf("Failed to chmod dateDir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dateDir, 0755) })
+		if err := organiser.OrganiseByDate(srcDir, tgtDir, nil); err == nil {
+			t.Error("Expected OrganiseByDate to return error when destination Lstat fails with EACCES")
+		}
+	}
+
+	// OrganiseByDate propagates os.Rename error (EACCES when dateDir is read-only)
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		srcDir2, tgtDir2 := createDirs(t, t.TempDir())
+		createFileWithDate(t, srcDir2, "ok.jpg", testDate)
+		dateDir2 := createDateDir(t, tgtDir2, "2023 06 June 15")
+		if err := os.Chmod(dateDir2, 0555); err != nil {
+			t.Fatalf("Failed to chmod dateDir2: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dateDir2, 0755) })
+		if err := organiser.OrganiseByDate(srcDir2, tgtDir2, nil); err == nil {
+			t.Error("Expected OrganiseByDate to propagate rename error")
+		}
+	}
 }

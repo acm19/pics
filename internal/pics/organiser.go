@@ -151,6 +151,9 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 		pairedDateCache[heicPath] = fileDate
 	}
 
+	pairedDestPaths := make(map[string]string, len(heicToMov)*2)
+	reservedPaths := make(map[string]bool, len(heicToMov)*2)
+
 	current := 0
 	for _, entry := range entries {
 		if entry.IsDir() || isHiddenFile(entry.Name()) {
@@ -203,7 +206,11 @@ func (o *fileOrganiser) OrganiseByDate(sourceDir, targetDir string, progressChan
 		if err := os.MkdirAll(destDir, 0755); err != nil {
 			return err
 		}
-		if err := moveFile(filePath, filepath.Join(destDir, entry.Name())); err != nil {
+		dstPath, err := resolveOrganiseDestPath(filePath, entry.Name(), destDir, heicToMov, movToHEIC, pairedDestPaths, reservedPaths)
+		if err != nil {
+			return err
+		}
+		if err := moveFile(filePath, dstPath); err != nil {
 			return err
 		}
 	}
@@ -323,24 +330,129 @@ func (o *fileOrganiser) organiseVideos(dir string, baseName string, pairedRootMo
 	return err
 }
 
+// resolveOrganiseDestPath resolves a collision-free destination path in destDir,
+// keeping paired HEIC/MOV names synchronised so live photo pairing is preserved.
+func resolveOrganiseDestPath(
+	filePath string,
+	name string,
+	destDir string,
+	heicToMov map[string]string,
+	movToHEIC map[string]string,
+	pairedDestPaths map[string]string,
+	reservedPaths map[string]bool,
+) (string, error) {
+	if dst, ok := pairedDestPaths[filePath]; ok {
+		return dst, nil
+	}
+
+	if movPath, ok := heicToMov[filePath]; ok {
+		hDst, mDst, err := uniquePairPathsInDir(destDir, name, filepath.Base(movPath), reservedPaths)
+		if err != nil {
+			return "", err
+		}
+		pairedDestPaths[filePath] = hDst
+		pairedDestPaths[movPath] = mDst
+		reservedPaths[strings.ToLower(hDst)] = true
+		reservedPaths[strings.ToLower(mDst)] = true
+		return hDst, nil
+	}
+
+	if heicPath, ok := movToHEIC[filePath]; ok {
+		hDst, mDst, err := uniquePairPathsInDir(destDir, filepath.Base(heicPath), name, reservedPaths)
+		if err != nil {
+			return "", err
+		}
+		pairedDestPaths[heicPath] = hDst
+		pairedDestPaths[filePath] = mDst
+		reservedPaths[strings.ToLower(hDst)] = true
+		reservedPaths[strings.ToLower(mDst)] = true
+		return mDst, nil
+	}
+
+	dst, err := uniquePathInDirExcluding(destDir, name, reservedPaths)
+	if err != nil {
+		return "", err
+	}
+	reservedPaths[strings.ToLower(dst)] = true
+	return dst, nil
+}
+
+// pathAvailable reports whether candidate is neither reserved (case-insensitively)
+// nor already present on disk (including dangling symlinks).
+func pathAvailable(candidate string, reserved map[string]bool) (bool, error) {
+	if reserved[strings.ToLower(candidate)] {
+		return false, nil
+	}
+	_, err := os.Lstat(candidate)
+	if err == nil {
+		return false, nil
+	}
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	return false, err
+}
+
+// uniquePairPathsInDir returns unused destination paths in dir for a paired HEIC/MOV pair.
+// When both files share a stem (case-insensitively), any collision suffix is applied to both
+// using the HEIC stem so the pair stays stem-matched.
+func uniquePairPathsInDir(dir, heicName, movName string, reserved map[string]bool) (string, string, error) {
+	heicExt := filepath.Ext(heicName)
+	heicStem := strings.TrimSuffix(heicName, heicExt)
+	movExt := filepath.Ext(movName)
+	movStem := strings.TrimSuffix(movName, movExt)
+	if strings.EqualFold(heicStem, movStem) {
+		movStem = heicStem
+	}
+
+	for i := 0; ; i++ {
+		var hCand, mCand string
+		if i == 0 {
+			hCand = filepath.Join(dir, heicName)
+			mCand = filepath.Join(dir, movName)
+		} else {
+			hCand = filepath.Join(dir, fmt.Sprintf("%s_%d%s", heicStem, i, heicExt))
+			mCand = filepath.Join(dir, fmt.Sprintf("%s_%d%s", movStem, i, movExt))
+		}
+
+		hFree, err := pathAvailable(hCand, reserved)
+		if err != nil {
+			return "", "", err
+		}
+		mFree, err := pathAvailable(mCand, reserved)
+		if err != nil {
+			return "", "", err
+		}
+		if hFree && mFree {
+			return hCand, mCand, nil
+		}
+	}
+}
+
 // uniquePathInDir returns filepath.Join(dir, name) if unused, otherwise appends a numeric suffix before the extension.
 func uniquePathInDir(dir, name string) (string, error) {
+	return uniquePathInDirExcluding(dir, name, nil)
+}
+
+func uniquePathInDirExcluding(dir, name string, reserved map[string]bool) (string, error) {
 	candidate := filepath.Join(dir, name)
-	if _, err := os.Stat(candidate); err != nil {
-		if os.IsNotExist(err) {
-			return candidate, nil
-		}
+	free, err := pathAvailable(candidate, reserved)
+	if err != nil {
 		return "", err
+	}
+	if free {
+		return candidate, nil
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 1; ; i++ {
 		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, i, ext))
-		if _, err := os.Stat(candidate); err != nil {
-			if os.IsNotExist(err) {
-				return candidate, nil
-			}
+		free, err := pathAvailable(candidate, reserved)
+		if err != nil {
 			return "", err
+		}
+		if free {
+			return candidate, nil
 		}
 	}
 }
