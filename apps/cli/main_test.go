@@ -260,6 +260,19 @@ func TestSubcommandsUseRunE(t *testing.T) {
 	}
 }
 
+func TestParseCmdTempDirFlag(t *testing.T) {
+	flag := parseCmd.Flags().Lookup("temp-dir")
+	if flag == nil {
+		t.Fatal("expected --temp-dir flag to be registered on parse command")
+	}
+	if flag.DefValue != "" {
+		t.Errorf("expected --temp-dir to default to empty, got %q", flag.DefValue)
+	}
+	if !strings.Contains(flag.Usage, "TARGET_DIR") {
+		t.Errorf("expected --temp-dir usage to mention TARGET_DIR, got %q", flag.Usage)
+	}
+}
+
 func TestRunParseValidation(t *testing.T) {
 	origFlags := parseFlags
 	t.Cleanup(func() { parseFlags = origFlags })

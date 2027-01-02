@@ -49,13 +49,14 @@ func (p *mediaParser) Parse(sourceDir, targetDir string, opts ParseOptions) erro
 	sourceDir = strings.TrimSuffix(sourceDir, "/")
 	targetDir = strings.TrimSuffix(targetDir, "/")
 
-	// Create unique temporary directory in system temp with random suffix
-	tmpTarget, err := os.MkdirTemp("", "pics-*")
+	// Stage files next to TARGET_DIR by default so that moving them into place
+	// stays on one filesystem and can use an atomic rename instead of a copy.
+	tmpTarget, err := createStagingDir(sourceDir, targetDir, opts.TempDir)
 	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
+		return err
 	}
 	defer os.RemoveAll(tmpTarget)
-	logger.Info("Created temporary directory", "path", tmpTarget)
+	logger.Info("Created staging directory", "path", tmpTarget)
 
 	logger.Info("Processing media files (copy and compress)", "source", sourceDir, "target", tmpTarget)
 	processStart := time.Now()
@@ -76,6 +77,54 @@ func (p *mediaParser) Parse(sourceDir, targetDir string, opts ParseOptions) erro
 	}
 
 	logger.Info("Processing complete")
+	return nil
+}
+
+// stagingDirPattern is the name pattern of the hidden staging directory Parse creates.
+const stagingDirPattern = ".pics-tmp-*"
+
+// createStagingDir creates the temporary directory that Parse stages copied media in.
+// Unless tempDir is set, the staging directory is a hidden sibling of targetDir so that
+// staged files stay on the same filesystem as targetDir and can be moved into it with an
+// atomic rename rather than a cross-device copy. A custom tempDir must be an existing
+// directory that does not overlap sourceDir.
+func createStagingDir(sourceDir, targetDir, tempDir string) (string, error) {
+	parent := filepath.Dir(filepath.Clean(targetDir))
+	if tempDir != "" {
+		if err := validateStagingParent(sourceDir, tempDir); err != nil {
+			return "", err
+		}
+		parent = tempDir
+	}
+
+	stagingDir, err := os.MkdirTemp(parent, stagingDirPattern)
+	if err != nil {
+		if tempDir == "" {
+			return "", fmt.Errorf("failed to create staging directory next to TARGET_DIR: %w (use --temp-dir to stage elsewhere)", err)
+		}
+		return "", fmt.Errorf("failed to create staging directory in TEMP_DIR: %w", err)
+	}
+	return stagingDir, nil
+}
+
+// validateStagingParent rejects a TempDir that is not a directory or that is SOURCE_DIR
+// or inside it, because staging there would make Parse discover its own staged files.
+func validateStagingParent(sourceDir, tempDir string) error {
+	tempInfo, err := os.Stat(tempDir)
+	if err != nil || !tempInfo.IsDir() {
+		return fmt.Errorf("TEMP_DIR is not a valid directory: %s", tempDir)
+	}
+
+	sourceInfo, err := os.Stat(sourceDir)
+	if err != nil || !sourceInfo.IsDir() {
+		return fmt.Errorf("SOURCE_DIR is not a valid directory: %s", sourceDir)
+	}
+
+	absSource := resolveDirPath(sourceDir)
+	absTemp := resolveDirPath(tempDir)
+	if absSource == absTemp || isSubpath(absSource, absTemp) || hasAncestorSameFile(absTemp, sourceInfo) {
+		return fmt.Errorf("TEMP_DIR (%s) must not be SOURCE_DIR or inside SOURCE_DIR (%s)", absTemp, absSource)
+	}
 	return nil
 }
 

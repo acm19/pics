@@ -71,6 +71,7 @@ var (
 	parseFlags struct {
 		compressJPEGs bool
 		jpegQuality   int
+		tempDir       string
 	}
 	backupFlags struct {
 		maxConcurrent int
@@ -94,6 +95,7 @@ func init() {
 	defaultParse := pics.DefaultParseOptions()
 	parseCmd.Flags().BoolVarP(&parseFlags.compressJPEGs, "compress", "c", defaultParse.CompressJPEGs, "Enable JPEG compression")
 	parseCmd.Flags().IntVarP(&parseFlags.jpegQuality, "rate", "r", defaultParse.JPEGQuality, "JPEG compression quality (1-100)")
+	parseCmd.Flags().StringVar(&parseFlags.tempDir, "temp-dir", defaultParse.TempDir, "Parent directory for the staging directory (default: a hidden sibling of TARGET_DIR)")
 
 	// Backup command flags
 	backupCmd.Flags().IntVarP(&backupFlags.maxConcurrent, "max-concurrent", "c", 5, "Maximum concurrent operations")
@@ -158,6 +160,7 @@ func runParse(cmd *cobra.Command, args []string) error {
 	opts := pics.DefaultParseOptions()
 	opts.CompressJPEGs = parseFlags.compressJPEGs
 	opts.JPEGQuality = parseFlags.jpegQuality
+	opts.TempDir = parseFlags.tempDir
 
 	logger.Info("Starting media parsing", "source", sourceDir, "target", targetDir)
 	organiser := pics.NewFileOrganiser(et)
