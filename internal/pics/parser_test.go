@@ -15,7 +15,6 @@ import (
 var testParseOptions = ParseOptions{
 	CompressJPEGs:  false, // Disable compression since test files aren't real JPEGs
 	JPEGQuality:    50,
-	TempDirName:    "tmp_image",
 	MaxConcurrency: 100,
 }
 
@@ -434,12 +433,161 @@ func TestDefaultParseOptions(t *testing.T) {
 		t.Errorf("Expected JPEGQuality to be 50, got %d", opts.JPEGQuality)
 	}
 
-	if opts.TempDirName != "tmp_image" {
-		t.Errorf("Expected TempDirName to be 'tmp_image', got %s", opts.TempDirName)
+	if opts.TempDir != "" {
+		t.Errorf("Expected TempDir to be empty by default, got %s", opts.TempDir)
 	}
 
 	if opts.MaxConcurrency != 100 {
 		t.Errorf("Expected MaxConcurrency to be 100, got %d", opts.MaxConcurrency)
+	}
+}
+
+func TestCreateStagingDir(t *testing.T) {
+	t.Run("defaults to a hidden sibling of TARGET_DIR", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+
+		stagingDir, err := createStagingDir(sourceDir, targetDir, "")
+		if err != nil {
+			t.Fatalf("Expected no error, got: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(stagingDir) })
+
+		if got, want := filepath.Dir(stagingDir), filepath.Dir(targetDir); got != want {
+			t.Errorf("Expected staging directory in %s, got %s", want, got)
+		}
+		if base := filepath.Base(stagingDir); !strings.HasPrefix(base, ".pics-tmp-") {
+			t.Errorf("Expected hidden staging directory name, got %s", base)
+		}
+		info, err := os.Stat(stagingDir)
+		if err != nil || !info.IsDir() {
+			t.Errorf("Expected staging directory to be created, got: %v", err)
+		}
+	})
+
+	t.Run("uses TEMP_DIR when set", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+		tempDir := filepath.Join(tmpDir, "staging")
+		if err := os.MkdirAll(tempDir, 0o755); err != nil {
+			t.Fatalf("Failed to create TEMP_DIR: %v", err)
+		}
+
+		stagingDir, err := createStagingDir(sourceDir, targetDir, tempDir)
+		if err != nil {
+			t.Fatalf("Expected no error, got: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(stagingDir) })
+
+		if got, want := filepath.Dir(stagingDir), tempDir; got != want {
+			t.Errorf("Expected staging directory in %s, got %s", want, got)
+		}
+	})
+
+	t.Run("rejects invalid or overlapping TEMP_DIR", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+		fileAsTempDir := filepath.Join(tmpDir, "not-a-directory")
+		if err := os.WriteFile(fileAsTempDir, []byte("x"), 0o644); err != nil {
+			t.Fatalf("Failed to create file: %v", err)
+		}
+		sourceSubdir := createSubdir(t, sourceDir, "staging")
+
+		tests := []struct {
+			name    string
+			tempDir string
+		}{
+			{"missing directory", filepath.Join(tmpDir, "missing")},
+			{"path is a file", fileAsTempDir},
+			{"same as SOURCE_DIR", sourceDir},
+			{"inside SOURCE_DIR", sourceSubdir},
+			{"cleaned path inside SOURCE_DIR", filepath.Join(sourceDir, "nested", "..", "staging")},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				_, err := createStagingDir(sourceDir, targetDir, tt.tempDir)
+				if err == nil {
+					t.Fatalf("Expected error for TEMP_DIR %s", tt.tempDir)
+				}
+				if !strings.Contains(err.Error(), "TEMP_DIR") {
+					t.Errorf("Expected error to mention TEMP_DIR, got: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects TEMP_DIR symlinked into SOURCE_DIR", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+		insideSource := createSubdir(t, sourceDir, "staging")
+		linkPath := filepath.Join(tmpDir, "staging-link")
+		if err := os.Symlink(insideSource, linkPath); err != nil {
+			t.Skipf("Symlinks not available: %v", err)
+		}
+
+		if _, err := createStagingDir(sourceDir, targetDir, linkPath); err == nil {
+			t.Error("Expected error when TEMP_DIR resolves inside SOURCE_DIR")
+		}
+	})
+}
+
+func TestMediaParser_ParseWithTempDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+	tempDir := filepath.Join(tmpDir, "staging")
+	if err := os.MkdirAll(tempDir, 0o755); err != nil {
+		t.Fatalf("Failed to create TEMP_DIR: %v", err)
+	}
+
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+	createMediaFile(t, sourceDir, "image1.jpg", testDate)
+
+	opts := testParseOptions
+	opts.TempDir = tempDir
+	if err := createTestParser(t).Parse(sourceDir, targetDir, opts); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	assertMediaFileExists(t, filepath.Join(targetDir, "2023 06 June 15", "2023_06_June_15_00001.jpg"))
+
+	// The staging directory itself must be cleaned up, leaving the caller's TEMP_DIR untouched.
+	entries, err := os.ReadDir(tempDir)
+	if err != nil {
+		t.Fatalf("Failed to read TEMP_DIR: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("Expected TEMP_DIR to be empty after parse, found %d entries", len(entries))
+	}
+
+	// Nothing should have been staged next to TARGET_DIR when TEMP_DIR is set.
+	assertNoSiblingStagingDirs(t, targetDir)
+}
+
+func TestMediaParser_ParseCleansUpSiblingStagingDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	sourceDir, targetDir := createSourceAndTarget(t, tmpDir)
+
+	testDate := time.Date(2023, 6, 15, 10, 30, 0, 0, time.UTC)
+	createMediaFile(t, sourceDir, "image1.jpg", testDate)
+
+	if err := createTestParser(t).Parse(sourceDir, targetDir, testParseOptions); err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	assertNoSiblingStagingDirs(t, targetDir)
+}
+
+func assertNoSiblingStagingDirs(t *testing.T, targetDir string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(filepath.Clean(targetDir)))
+	if err != nil {
+		t.Fatalf("Failed to read parent of TARGET_DIR: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".pics-tmp-") {
+			t.Errorf("Expected staging directory %s to be removed", entry.Name())
+		}
 	}
 }
 

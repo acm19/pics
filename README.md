@@ -123,7 +123,7 @@ pics uninstall-autocomplete
 Autocomplete provides suggestions for:
 - Commands: `parse`, `rename`, `backup`, `thaw`, `restore`
 - Per-command flags:
-  - `parse`: `--compress`, `--rate`
+  - `parse`: `--compress`, `--rate`, `--temp-dir`
   - `backup`: `--max-concurrent`
   - `thaw`: `--max-concurrent`, `--from`, `--to`, `--tier`, `--restore-days`
   - `restore`: `--max-concurrent`, `--from`, `--to`
@@ -141,6 +141,9 @@ Autocomplete provides suggestions for:
 ./pics parse SOURCE_DIR TARGET_DIR --rate 75
 ./pics parse SOURCE_DIR TARGET_DIR -r 75
 
+# Stage temporary files elsewhere when TARGET_DIR's parent is read-only
+./pics parse SOURCE_DIR TARGET_DIR --temp-dir /fast/scratch
+
 # Using make
 make run ARGS="parse /path/to/source /path/to/target --rate 75"
 ```
@@ -151,6 +154,7 @@ make run ARGS="parse /path/to/source /path/to/target --rate 75"
 
 **Flags:**
 - `--rate, -r` - JPEG compression quality (0-100, default: 50).
+- `--temp-dir` - Parent directory for the staging directory used during parsing (default: a hidden sibling of `TARGET_DIR`, e.g. `.pics-tmp-*`). Staging next to `TARGET_DIR` keeps temporary files on the same filesystem as the target so they can be moved into place with an atomic rename, avoiding a cross-device copy and preventing large libraries from filling a RAM-backed `/tmp`. Set this flag when the parent of `TARGET_DIR` is read-only or on a different filesystem; it must be an existing directory that is neither `SOURCE_DIR` nor inside it.
 
 ### Rename a date-based directory
 
