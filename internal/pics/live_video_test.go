@@ -366,3 +366,63 @@ func TestDiscoverDirectoryLiveVideos_SkipsHiddenDotFiles(t *testing.T) {
 		t.Errorf("Expected hidden dot file in live_videos not to be tracked as orphan, got %v", pairing.untouchedOrphans)
 	}
 }
+
+func TestPairLiveVideosFromIdentities_RejectsConflictingContentIDs(t *testing.T) {
+	// Tier 2 (OriginalFileName): conflicting non-empty ContentIdentifier UUIDs must NOT pair
+	h1 := "/dir/2023_06_June_15_00001.heic"
+	m1 := "/dir/live_videos/2023_06_June_15_00001.mov"
+	idsTier2 := map[string]mediaIdentity{
+		h1: {contentID: "UUID-AAA", originalStem: "IMG_0001", currentStem: "2023_06_June_15_00001"},
+		m1: {contentID: "UUID-BBB", originalStem: "IMG_0001", currentStem: "2023_06_June_15_00001"},
+	}
+	if pairs := pairLiveVideosFromIdentities([]string{h1}, []string{m1}, idsTier2, false); len(pairs) != 0 {
+		t.Errorf("Expected no Tier 2 pairing when ContentIdentifier UUIDs conflict, got %v", pairs)
+	}
+
+	// Tier 2: skips conflicting candidate on current-stem and original-stem preferences, picking compatible candidate
+	hConflict := "/dir/IMG_0001.heic"
+	hCompat := "/dir/other_name.heic"
+	mTarget := "/dir/IMG_0001.mov"
+	idsFallback := map[string]mediaIdentity{
+		hConflict: {contentID: "UUID-AAA", originalStem: "IMG_0001", currentStem: "IMG_0001"},
+		hCompat:   {contentID: "", originalStem: "img_0001", currentStem: "other_name"},
+		mTarget:   {contentID: "UUID-BBB", originalStem: "IMG_0001", currentStem: "IMG_0001"},
+	}
+	pairsFallback := pairLiveVideosFromIdentities([]string{hConflict, hCompat}, []string{mTarget}, idsFallback, false)
+	if pairsFallback[hCompat] != mTarget || len(pairsFallback) != 1 {
+		t.Errorf("Expected %s -> %s skipping conflicting %s, got %v", hCompat, mTarget, hConflict, pairsFallback)
+	}
+
+	// Tier 3 (exact and case-insensitive stem with requireSameStemWhenNoUUID=true): conflicting UUIDs must NOT pair
+	hExact := "/tmp/IMG_0002.HEIC"
+	mExact := "/tmp/IMG_0002.MOV"
+	hCase := "/tmp/img_0003.heic"
+	mCase := "/tmp/IMG_0003.MOV"
+	idsTier3 := map[string]mediaIdentity{
+		hExact: {contentID: "UUID-111", currentStem: "IMG_0002"},
+		mExact: {contentID: "UUID-222", currentStem: "IMG_0002"},
+		hCase:  {contentID: "UUID-333", currentStem: "img_0003"},
+		mCase:  {contentID: "UUID-444", currentStem: "IMG_0003"},
+	}
+	if pairs := pairLiveVideosFromIdentities([]string{hExact, hCase}, []string{mExact, mCase}, idsTier3, true); len(pairs) != 0 {
+		t.Errorf("Expected no Tier 3 pairing when ContentIdentifier UUIDs conflict, got %v", pairs)
+	}
+}
+
+func TestPairLiveVideos_CaseInsensitiveContentIdentifierUUID(t *testing.T) {
+	h := "/tmp/IMG_1001.HEIC"
+	m := "/tmp/IMG_9999.MOV"
+	ids := map[string]mediaIdentity{
+		h: {contentID: "ABCDEF01-2345-6789-ABCD-EF0123456789", currentStem: "IMG_1001"},
+		m: {contentID: "abcdef01-2345-6789-abcd-ef0123456789", currentStem: "IMG_9999"},
+	}
+
+	if hasConflictingContentID(ids[h], ids[m]) {
+		t.Fatal("Expected UUIDs differing only in hex case not to conflict")
+	}
+
+	pairs := pairLiveVideosFromIdentities([]string{h}, []string{m}, ids, true)
+	if pairs[h] != m {
+		t.Errorf("Expected mixed-case ContentIdentifier UUIDs to pair in Tier 1, got %v", pairs)
+	}
+}
