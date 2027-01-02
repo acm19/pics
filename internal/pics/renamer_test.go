@@ -765,3 +765,61 @@ func TestFileRenamer_SkipsHiddenDotFiles(t *testing.T) {
 	assertFileExists(t, filepath.Join(testDir, ".DS_Store"))
 	assertFileExists(t, filepath.Join(testDir, ".hidden.heic"))
 }
+
+type saboteurExifWriter struct {
+	callCount     int
+	deleteOnCall  int
+	blockRollback string
+}
+
+func (s *saboteurExifWriter) WriteOriginalFileNameIfMissing(filePath, _ string) (bool, error) {
+	s.callCount++
+	if s.callCount == s.deleteOnCall {
+		_ = os.Remove(filePath)
+		if s.blockRollback != "" {
+			_ = os.MkdirAll(s.blockRollback, 0755)
+			_ = os.WriteFile(filepath.Join(s.blockRollback, "blocker"), []byte("x"), 0644)
+		}
+	}
+	return false, nil
+}
+
+func (s *saboteurExifWriter) WriteVideoOriginalFileNameIfMissing(_, _ string) (bool, error) {
+	return false, nil
+}
+
+func TestFileRenamer_Phase1RollbackRestoresEarlierMovesAndLogsWarning(t *testing.T) {
+	t.Run("rolls back first file when second Phase 1 rename fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		f1 := createFileWithDate(t, tmpDir, "a.jpg", time.Date(2023, 6, 15, 10, 0, 0, 0, time.UTC))
+		createFileWithDate(t, tmpDir, "b.jpg", time.Date(2023, 6, 15, 11, 0, 0, 0, time.UTC))
+
+		et := createTestExiftool(t)
+		r := NewFileRenamer(et).(*fileRenamer)
+		r.exifWriter = &saboteurExifWriter{deleteOnCall: 2}
+		if _, err := r.RenameFilesWithPattern(tmpDir, "2023_06_June_15", NewExtensions().IsImage, nil); err == nil {
+			t.Fatal("Expected Phase 1 rename failure on second file")
+		}
+		assertFileExists(t, f1)
+		leftovers, err := filepath.Glob(filepath.Join(tmpDir, tmpRenamePrefix+"*"))
+		if err != nil {
+			t.Fatalf("Failed to glob temporary files: %v", err)
+		}
+		if len(leftovers) != 0 {
+			t.Errorf("Expected zero stranded temporary files after rollback, found: %v", leftovers)
+		}
+	})
+
+	t.Run("logs warning when rollback rename itself fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		f1 := createFileWithDate(t, tmpDir, "a.jpg", time.Date(2023, 6, 15, 10, 0, 0, 0, time.UTC))
+		createFileWithDate(t, tmpDir, "b.jpg", time.Date(2023, 6, 15, 11, 0, 0, 0, time.UTC))
+
+		et := createTestExiftool(t)
+		r := NewFileRenamer(et).(*fileRenamer)
+		r.exifWriter = &saboteurExifWriter{deleteOnCall: 2, blockRollback: f1}
+		if _, err := r.RenameFilesWithPattern(tmpDir, "2023_06_June_15", NewExtensions().IsImage, nil); err == nil {
+			t.Fatal("Expected Phase 1 rename failure on second file")
+		}
+	})
+}
